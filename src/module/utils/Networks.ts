@@ -27,6 +27,7 @@ import {
   clampConcurrency,
   downloadMultipart,
   MULTIPART_MIN_SIZE,
+  parseContentRange,
   probeRangeSupport
 } from './MultipartDownloader.js'
 
@@ -394,7 +395,13 @@ export class Networks {
     }
 
     const controller = new AbortController()
-    const timeoutId = setTimeout(() => controller.abort(), isLiveStream ? 120000 : 90000)
+    let stuckCheckInterval: NodeJS.Timeout | undefined
+    const clearStuckCheck = (): void => {
+      if (stuckCheckInterval) {
+        clearInterval(stuckCheckInterval)
+        stuckCheckInterval = undefined
+      }
+    }
     try {
       let totalBytes = -1
       let startByte = 0
@@ -413,102 +420,138 @@ export class Networks {
       const httpAgent = retryCount > 0
         ? new http.Agent({ keepAlive: false, timeout: 60000 })
         : this.httpAgent
-      const downloadConfig: AxiosRequestConfig = {
-        url: this.url,
-        method: 'GET',
-        responseType: 'stream',
-        signal: controller.signal,
-        timeout: 0,
-        maxRedirects: 5,
-        decompress: false,
-        maxContentLength: Infinity,
-        maxBodyLength: Infinity,
-        headers: {
-          'User-Agent': this.userAgent,
-          Accept: '*/*',
-          'Accept-Encoding': 'identity',
-          Connection: retryCount > 0 ? 'close' : 'keep-alive',
-          ...(startByte > 0 ? { Range: `bytes=${startByte}-` } : {}),
-          ...this.headers
-        }
-      }
-      if (this.url.startsWith('https:')) downloadConfig.httpsAgent = httpsAgent
-      else if (this.url.startsWith('http:')) downloadConfig.httpAgent = httpAgent
-      const response = await axios<Readable>(downloadConfig)
-      clearTimeout(timeoutId)
-      if (response.status < 200 || response.status >= 300) throw new Error(`下载失败，状态码: ${response.status}`)
-      if (startByte > 0 && response.status !== 206) {
-        logger.warn('服务器不支持断点续传，将重新下载整个文件')
-        startByte = 0
-        if (fs.existsSync(filepath)) fs.unlinkSync(filepath)
-      }
-      if (response.status === 206 && response.headers['content-range']) {
-        const rangeStart = Number(String(response.headers['content-range']).match(/bytes\s+(\d+)-/)?.[1])
-        if (Number.isFinite(rangeStart) && rangeStart !== startByte) {
-          logger.warn(`Content-Range 起始位置不匹配: 请求 ${startByte}, 实际 ${rangeStart}，将重新下载`)
-          if (fs.existsSync(filepath)) fs.unlinkSync(filepath)
-          response.data.destroy?.()
-          throw new Error('Content-Range 起始位置不匹配')
-        }
-      }
-      if (!isLiveStream && response.headers['content-length']) {
-        const contentLength = parseInt(String(response.headers['content-length'])) || -1
-        totalBytes = response.status === 206 && contentLength > 0 ? startByte + contentLength : contentLength
-      }
 
-      const bufferSize = totalBytes > 50 * MB ? 32 * MB : 16 * MB
-      const writer = fs.createWriteStream(filepath, {
-        flags: startByte > 0 ? 'r+' : 'w',
-        start: startByte > 0 ? startByte : undefined,
-        highWaterMark: bufferSize
-      })
       let downloadedBytes = startByte
       let lastUpdate = 0
       let lastChunkTime = Date.now()
-      let stuckCheckInterval: NodeJS.Timeout | undefined
-      const transform = new Transform({
-        highWaterMark: bufferSize,
-        transform (chunk: Buffer, _encoding, callback): void {
-          downloadedBytes += chunk.length
-          lastChunkTime = Date.now()
-          if (isLiveStream && downloadedBytes >= liveStreamMaxSize) {
-            controller.abort()
-            callback(null, chunk)
-            return
-          }
-          const now = Date.now()
-          if (now - lastUpdate > 2000) {
-            progressCallback(downloadedBytes, isLiveStream ? liveStreamMaxSize : totalBytes > 0 ? totalBytes : -1, isLiveStream)
-            lastUpdate = now
-          }
-          callback(null, chunk)
-        }
-      })
+      let requestStart = startByte
+      const rangeChunkSize = 8 * MB
       stuckCheckInterval = setInterval(() => {
         if (Date.now() - lastChunkTime > 30000) {
           controller.abort()
-          if (stuckCheckInterval) clearInterval(stuckCheckInterval)
+          clearStuckCheck()
         }
       }, 5000)
-      try {
+
+      while (true) {
+        const requestEnd = isLiveStream
+          ? undefined
+          : Math.min(requestStart + rangeChunkSize - 1, totalBytes > 0 ? totalBytes - 1 : Number.MAX_SAFE_INTEGER)
+        const downloadConfig: AxiosRequestConfig = {
+          url: this.url,
+          method: 'GET',
+          responseType: 'stream',
+          signal: controller.signal,
+          timeout: 0,
+          maxRedirects: 5,
+          decompress: false,
+          maxContentLength: Infinity,
+          maxBodyLength: Infinity,
+          headers: {
+            'User-Agent': this.userAgent,
+            Accept: '*/*',
+            'Accept-Encoding': 'identity',
+            Connection: retryCount > 0 ? 'close' : 'keep-alive',
+            ...this.headers,
+            ...(!isLiveStream ? { Range: `bytes=${requestStart}-${requestEnd}` } : {})
+          }
+        }
+        if (this.url.startsWith('https:')) downloadConfig.httpsAgent = httpsAgent
+        else if (this.url.startsWith('http:')) downloadConfig.httpAgent = httpAgent
+        const requestTimeout = setTimeout(() => controller.abort(), isLiveStream ? 120000 : 90000)
+        let response: AxiosResponse<Readable>
+        try {
+          response = await axios<Readable>(downloadConfig)
+        } finally {
+          clearTimeout(requestTimeout)
+        }
+        if (response.status < 200 || response.status >= 300) throw new Error(`下载失败，状态码: ${response.status}`)
+
+        let responseRange: ReturnType<typeof parseContentRange> = null
+        if (!isLiveStream && response.status === 206) {
+          responseRange = parseContentRange(response.headers['content-range'])
+          if (!responseRange || responseRange.start !== requestStart || (requestEnd !== undefined && responseRange.end > requestEnd)) {
+            logger.warn(`Content-Range 与请求不一致: 请求 ${requestStart}-${requestEnd ?? '?'}, 返回 ${String(response.headers['content-range'] || '无')}`)
+            response.data.destroy?.()
+            if (fs.existsSync(filepath)) fs.unlinkSync(filepath)
+            throw new Error('Content-Range 与请求不一致')
+          }
+          totalBytes = responseRange.total
+        } else if (!isLiveStream) {
+          if (requestStart > 0) {
+            logger.warn('服务器不支持断点续传，将重新下载整个文件')
+            if (fs.existsSync(filepath)) fs.unlinkSync(filepath)
+            requestStart = 0
+            downloadedBytes = 0
+          }
+          totalBytes = response.headers['content-length']
+            ? parseInt(String(response.headers['content-length'])) || -1
+            : -1
+        }
+
+        const chunkStart = requestStart
+        const bufferSize = totalBytes > 50 * MB ? 32 * MB : 16 * MB
+        const writer = fs.createWriteStream(filepath, {
+          flags: chunkStart > 0 ? 'r+' : 'w',
+          start: chunkStart > 0 ? chunkStart : undefined,
+          highWaterMark: bufferSize
+        })
+        downloadedBytes = chunkStart
+        let received = 0
+        const transform = new Transform({
+          highWaterMark: bufferSize,
+          transform (chunk: Buffer, _encoding, callback): void {
+            received += chunk.length
+            downloadedBytes += chunk.length
+            lastChunkTime = Date.now()
+            if (isLiveStream && downloadedBytes >= liveStreamMaxSize) {
+              controller.abort()
+              callback(null, chunk)
+              return
+            }
+            const now = Date.now()
+            if (now - lastUpdate > 2000) {
+              progressCallback(downloadedBytes, isLiveStream ? liveStreamMaxSize : totalBytes > 0 ? totalBytes : -1, isLiveStream)
+              lastUpdate = now
+            }
+            callback(null, chunk)
+          }
+        })
         if (throttle.enabled) {
           logger.debug(`启用限速下载: ${formatBytes(throttle.currentSpeed)}/s`)
           await pipeline(response.data, new ThrottleStream(throttle.currentSpeed), transform, writer)
         } else {
           await pipeline(response.data, transform, writer)
         }
-      } finally {
-        if (stuckCheckInterval) clearInterval(stuckCheckInterval)
+
+        if (!isLiveStream && responseRange) {
+          const expectedBytes = responseRange.end - responseRange.start + 1
+          if (received !== expectedBytes) {
+            throw new Error(`分段下载长度不匹配: 期望 ${expectedBytes} 字节，实际 ${received} 字节`)
+          }
+          if (totalBytes > 0 && downloadedBytes < totalBytes) {
+            if (downloadedBytes <= chunkStart) throw new Error('分段下载未取得数据')
+            requestStart = downloadedBytes
+            continue
+          }
+        }
+        break
       }
+
+      clearStuckCheck()
       const finalTotal = totalBytes > 0 ? totalBytes : downloadedBytes
       progressCallback(downloadedBytes, finalTotal, isLiveStream)
       return { filepath, totalBytes: downloadedBytes }
     } catch (error: unknown) {
-      clearTimeout(timeoutId)
+      clearStuckCheck()
       const axiosError = toAxiosError(error)
       if (isLiveStream && axiosError.code === 'ERR_CANCELED') {
         const stats = await fs.promises.stat(filepath).catch(() => ({ size: 0 }))
         return { filepath, totalBytes: stats.size }
+      }
+      if (axiosError.response?.status === 416 && fs.existsSync(filepath)) {
+        logger.warn('下载区间超出远端文件范围，清理本地残留文件后重试')
+        fs.unlinkSync(filepath)
       }
       if (retryCount < this.maxRetries) {
         const is403or429 = axiosError.response?.status === 403 || axiosError.response?.status === 429

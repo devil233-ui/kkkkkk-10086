@@ -1900,6 +1900,8 @@ interface BilibiliQualityResult<T extends BilibiliVideoStream> {
   accept_description: string[]
   videoList: T[]
   selectedQuality: string
+  /** 自动选择清晰度时已经探测到的视频大小（MB 数值字符串），供调用方复用 */
+  videoSize?: string
 }
 
 export const bilibiliProcessVideos = async <T extends BilibiliVideoStream & { base_url: string }> (
@@ -2039,10 +2041,14 @@ export const bilibiliProcessVideos = async <T extends BilibiliVideoStream & { ba
   }
 
   logger.warn('最终选中的画质:', selectedQuality)
+  const selectedVideo = videoList[0]
+  const selectedVideoSize = selectedVideo ? results[selectedVideo.id] : undefined
+  const videoSize = selectedVideoSize && /^\d+(\.\d+)?$/.test(selectedVideoSize) ? selectedVideoSize : undefined
   return {
     accept_description: qualityOptions.accept_description,
     videoList,
-    selectedQuality  // 添加选中的画质值到返回对象
+    selectedQuality, // 添加选中的画质值到返回对象
+    ...(videoSize ? { videoSize } : {})
   }
 }
 

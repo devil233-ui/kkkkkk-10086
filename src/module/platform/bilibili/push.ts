@@ -1,6 +1,6 @@
 import { Base, baseHeaders, Common, Config, downloadFile, mergeFile, Render, uploadFile, Version, processImageUrl } from '@/module/utils/index'
 import { createRequire } from 'node:module'
-import { bilibiliProcessVideos, cover, generateDecorationCard, getBilibiliDash, getBilibiliPayload, getvideosize, replacetext } from './bilibili.js'
+import { bilibiliProcessVideos, cover, generateDecorationCard, getBilibiliDash, getBilibiliPayload, getvideosize, pickBilibiliStreamUrl, replacetext } from './bilibili.js'
 import { buildBilibiliLiveSessionId, parseBilibiliLiveStartedAt } from './live-status.js'
 import {
   applyBilibiliEmojiTable,
@@ -1036,18 +1036,20 @@ export class Bilibilipush extends Base {
                       })
                       /** 替换原始的视频信息对象 */
                       playUrlDash.video = simplify
+                      const audioUrl = pickBilibiliStreamUrl(playUrlDash.audio?.[0])
                       const correctList = await bilibiliProcessVideos({
                         accept_description: playUrlPayload.accept_description ?? [],
                         bvid: dycrad.bvid,
                         qn: Config.bilibili.push.pushVideoQuality,
                         maxAutoVideoSize: Config.bilibili.push.pushMaxAutoVideoSize
-                      }, simplify, playUrlDash.audio?.[0]?.base_url || '')
+                      }, simplify, audioUrl)
                       playUrlDash.video = correctList.videoList
                       playUrlPayload.accept_description = correctList.accept_description
-                      /** 获取第一个视频流的大小 */
-                      videoSize = await getvideosize(
-                        correctList.videoList?.[0]?.base_url || '',
-                        playUrlDash.audio?.[0]?.base_url || '',
+                      const videoUrl = pickBilibiliStreamUrl(correctList.videoList?.[0])
+                      /** 自动选择清晰度时已经探测过大小就复用，避免重复请求 */
+                      videoSize = correctList.videoSize ?? await getvideosize(
+                        videoUrl,
+                        audioUrl,
                         dycrad.bvid || ''
                       )
                       if ((Config.upload.usefilelimit && Number(videoSize) > Number(Config.upload.filelimit)) && !Config.upload.compress) {
@@ -1066,14 +1068,14 @@ export class Bilibilipush extends Base {
                       logger.mark(`当前处于自动推送状态，解析到的视频大小为 ${logger.yellow(Number(videoSize))} MB`)
                       const infoData = asAmagiResponse<{ data: BilibiliVideoInfo }>(await this.amagi.getBilibiliData('单个视频作品数据', { bvid: dycrad.bvid, typeMode: 'strict' }))
                       const mp4File = await downloadFile(
-                        playUrlDash.video?.[0]?.base_url || '',
+                        videoUrl,
                         {
                           title: `Bil_V_${infoData.data.data.bvid}.mp4`,
                           headers: bilibiliBaseHeaders
                         }
                       )
                       const mp3File = await downloadFile(
-                        playUrlDash.audio?.[0]?.base_url || '',
+                        audioUrl,
                         {
                           title: `Bil_A_${infoData.data.data.bvid}.mp3`,
                           headers: bilibiliBaseHeaders
