@@ -193,6 +193,11 @@ export class kkkAdmin extends plugin {
           permission: 'master'
         },
         {
+          reg: /^#?(kkk)?\s*小红书\s*(扫码)?\s*登录$/i,
+          fnc: 'xhslogin',
+          permission: 'master'
+        },
+        {
           reg: /^#?kkk删除缓存$/,
           fnc: 'deltemp',
           permission: 'master'
@@ -317,6 +322,18 @@ export class kkkAdmin extends plugin {
     Config.modify('cookies', 'kuaishou', String(this.e.msg))
     this.reply('设置成功！')
     this.finish('saveksck')
+    return true
+  }
+
+  async xhslogin (e: CommandEvent): Promise<boolean> {
+    const { xhsLogin } = await import('@/module/platform/xiaohongshu/login')
+    await xhsLogin(e as Parameters<typeof xhsLogin>[0], {
+      waitForVerify: async prompt => {
+        await this.reply(prompt, true)
+        const ctx = await this.awaitContext(false, 120, '等待验证超时，登录已取消')
+        return ctx?.msg || ''
+      }
+    })
     return true
   }
 

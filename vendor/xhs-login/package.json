@@ -1,0 +1,10 @@
+{
+  "name": "kkk-xiaohongshu-login-runtime",
+  "private": true,
+  "version": "1.0.0",
+  "description": "仅供小红书扫码登录使用，隔离于插件现有Amagi",
+  "license": "GPL-3.0-only",
+  "dependencies": {
+    "@ikenxuan/amagi": "7.0.0-beta.11"
+  }
+}

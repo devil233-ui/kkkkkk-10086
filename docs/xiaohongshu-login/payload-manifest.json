@@ -1,0 +1,8 @@
+{
+  "lib/apps/admin.js": "380e0dad8b624ce76213fd532c809930daf25ac661ebda3f261a6d69eb71c3af",
+  "src/apps/admin.ts": "66fa74e4493f01e90400b9633fc7c966e111b7df7747c8947b49a6f0497b1bbf",
+  "tests/xiaohongshu-login.test.ts": "88598647fc48fe5a6d89d8e695d5bff6c156121b99b795648263bddd64d70ef1",
+  "src/module/platform/xiaohongshu/login.ts": "675bd4ceccc597c1c6bbe144ccd95a565cab4188ba311fa612d690cbfb56244b",
+  "lib/module/platform/xiaohongshu/login.js": "c18f58afb79477bdf8e906f3a19fcb847f24cf606484a6ddd84b5d66c5d53ef7",
+  "src/module/platform/douyin/douyin.ts": "6fe03543768d21319f9bb66528f1f53101cde6f7e6f8fea398630015c19c5e51"
+}

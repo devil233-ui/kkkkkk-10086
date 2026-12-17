@@ -238,7 +238,7 @@ let img: Awaited<ReturnType<typeof Render>>
 const getFirstUrl = (data?: UrlResource): string => data?.url_list?.find(Boolean) || ''
 
 /** 优先使用签名直链，避免包装 URL 302 到无法播放的 CDN 节点。 */
-export const pickDouyinPlayUrl = (playAddr?: UrlResource): string =>
+export const pickDouyinPlayUrl = (playAddr?: { url_list?: string[] } | null): string =>
   playAddr?.url_list?.[0] || playAddr?.url_list?.[1] || playAddr?.url_list?.[2] || ''
 
 const formatVideoStats = (statistics: DouyinAweme['statistics'] = {}): string => [
