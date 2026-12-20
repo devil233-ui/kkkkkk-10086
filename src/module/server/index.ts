@@ -11,6 +11,7 @@ import express, {
 } from 'express'
 import Config from '@/module/utils/Config'
 import Common from '@/module/utils/Common'
+import { resolveVideoCacheTtlMs } from '@/module/utils/cacheRetention'
 import Version from '@/module/utils/Version'
 import { sendNotFound } from './response.js'
 import { renderVideoPreviewPage } from './video-preview.js'
@@ -125,7 +126,7 @@ const createRenderVideoPage = (dependencies: VideoPreviewDependencies) => (
   const preview = dependencies.getVideoPreview(filename)
   const removeCache = preview?.removeCache ?? Boolean(Config.app.removeCache)
   const createdAt = preview?.createdAt ?? Date.now()
-  const expireAt = preview?.expireAt ?? (removeCache ? createdAt + 10 * 60 * 1000 : undefined)
+  const expireAt = preview?.expireAt ?? (removeCache ? createdAt + resolveVideoCacheTtlMs(Config.app.cacheKeepDays) : undefined)
   res.send(renderVideoPreviewPage({
     filename,
     filePath: preview?.filePath ?? videoPath,

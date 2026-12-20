@@ -25,6 +25,7 @@ export interface AppConfig {
   videoTool?: boolean
   defaulttool?: boolean
   removeCache?: boolean
+  cacheKeepDays?: number
   priority?: number
   sendforwardmsg?: boolean
   Theme?: number

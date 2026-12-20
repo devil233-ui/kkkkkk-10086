@@ -1,5 +1,6 @@
 import Config from '@/module/utils/Config'
 import Version from '@/module/utils/Version'
+import { resolveVideoKeepDays } from '@/module/utils/cacheRetention'
 import fs from 'fs'
 import type { PluginTask } from 'trss-yunzai'
 import type { ConfigName } from '@/types/config'
@@ -223,6 +224,9 @@ export class kkkAdmin extends plugin {
     await removeAllFiles(Common.tempDri.video)
       .then(() => logger.warn(Common.tempDri.video + '所有文件已删除'))
       .catch((err: unknown) => logger.error('删除文件时出错:', err))
+    // 发送成功的视频单独存放在保留目录，按保留天数清理，不随上面的整目录清空。
+    const removed = await Common.cleanupVideoSent(resolveVideoKeepDays(Config.app.cacheKeepDays))
+    if (removed > 0) logger.warn(`${Common.tempDri.videoSent} 已清理 ${removed} 个超过保留天数的视频`)
     return true
   }
 

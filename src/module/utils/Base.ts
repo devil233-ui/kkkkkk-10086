@@ -13,6 +13,7 @@ import Version from './Version.js'
 import Config from './Config.js'
 import { buildSharedUserAgentHeader } from '@/module/platform/common/userAgent'
 import Common from './Common.js'
+import { DAY_MS, resolveVideoCacheTtlMs, resolveVideoKeepDays } from './cacheRetention.js'
 import { getAdapterInfo } from './ErrorHandler/adapter.js'
 import { getActiveLogEntries } from './ErrorHandler/log-context.js'
 import { buildContextLogEntries, toErrorCardPlatform } from './ErrorHandler/render.js'
@@ -885,8 +886,9 @@ export const uploadFile = async (
   } else {
     File = useGroupFile ? file.filepath : `file://${file.filepath}`
   }
-  Common.registerVideoPreview(file.filepath, Boolean(Config.app.removeCache))
+  Common.registerVideoPreview(file.filepath, Boolean(Config.app.removeCache), resolveVideoCacheTtlMs(Config.app.cacheKeepDays))
 
+  let sent = false
   try {
     const msgType = isActiveMessage ? '主动' : '被动'
     const uploadType = useGroupFile ? '群文件' : '消息'
@@ -919,12 +921,14 @@ export const uploadFile = async (
       } else {
         await target!.sendMsg?.(segment.file(File))
       }
+      sent = true
       return true
     } else {
       const status = isActiveMessage
         ? await target?.sendMsg?.(segment.video(File) || videoUrl)
         : await e.reply!(segment.video(File) || videoUrl)
-      return wasMessageSent(status)
+      sent = wasMessageSent(status)
+      return sent
     }
   } catch (error) {
     if (options && options.active === false) {
@@ -933,7 +937,13 @@ export const uploadFile = async (
     logger.error('视频文件上传错误,' + String(error))
     return false
   } finally {
-    Config.app.removeCache && logger.info(`文件 ${file.filepath} 将在 10 分钟后删除`) && setTimeout(() => Common.removeFile(file.filepath), 10 * 60 * 1000)
+    if (sent && Config.app.removeCache) {
+      const keepDays = resolveVideoKeepDays(Config.app.cacheKeepDays)
+      const keptPath = Common.moveVideoToSent(file.filepath)
+      Common.registerVideoPreview(keptPath, true, keepDays * DAY_MS)
+      logger.info(`文件 ${keptPath} 已转入保留目录，将在 ${keepDays} 天后删除`)
+      Common.scheduleVideoRemove(keptPath, keepDays * DAY_MS)
+    }
   }
 }
 

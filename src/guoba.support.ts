@@ -234,7 +234,7 @@ const pushFilterSchemas: GuobaSchema[] = [
 const CONFIG_FIELDS: Record<ConfigName, string[]> = {
   cookies: ['douyin', 'bilibili', 'kuaishou', 'xiaohongshu'],
   app: [
-    'videotool', 'defaulttool', 'priority', 'parseTip', 'EmojiReply', 'removeCache',
+    'videotool', 'defaulttool', 'priority', 'parseTip', 'EmojiReply', 'removeCache', 'cacheKeepDays',
     'sendforwardmsg', 'fakeForward', 'errorLogSendTo', 'Theme', 'ambientCover', 'renderScale',
     'RemoveWatermark', 'RenderWaitTime', 'multiPageRender', 'multiPageHeight',
     'livePhotoSystem', 'livePhotoMode', 'APIServer', 'APIServerPort', 'APIServerMount', 'parseConcurrency'
@@ -507,7 +507,8 @@ const schemas: GuobaSchema[] = [
   sw('app.parseTip', '解析提示', '发送“检测到链接，开始解析”提示'),
   num('app.parseConcurrency', '解析并发数', 1, 16, '路', '控制同时解析任务数，建议保持默认 2 路'),
   sw('app.EmojiReply', '表情回应', '适配器或平台不支持时可关闭'),
-  sw('app.removeCache', '删除视频缓存', '自动删除下载到本地的视频缓存。保存目录云崽下的temp/kkkkkk-10086/kkkdownload，若要关闭请随时留意硬盘容量'),
+  sw('app.removeCache', '删除视频缓存', '开启后：每天凌晨 4:00 清空下载缓存目录（kkkdownload/video）；发送成功的视频会移到 kkkdownload/video-sent，按“视频保留天数”删除，凌晨 4:00 也会补删超期文件。关闭后请留意硬盘容量'),
+  num('app.cacheKeepDays', '视频保留天数', 1, 30, '天', '仅在“删除视频缓存”开启时生效：发送成功的视频保留多少天后删除，默认 3 天'),
   sw('app.sendforwardmsg', '发送合并转发消息', '发送合并转发消息，可能多用于抖音解析'),
   sw('app.fakeForward', '伪造合并转发消息', '开启后使用触发者身份展示转发'),
   select('app.errorLogSendTo', '错误日志接收者', [

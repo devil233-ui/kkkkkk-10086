@@ -8,6 +8,7 @@ import { Networks } from './Networks.js'
 import Version from './Version.js'
 import { QRCodeScanner } from './QRCodeScanner.js'
 import { XIAOHONGSHU_LINK_PATTERN } from '@/module/platform/xiaohongshu/link'
+import { DAY_MS, resolveVideoCacheTtlMs, splitTimerDelay } from './cacheRetention.js'
 
 interface VideoPreview {
   filename: string
@@ -298,7 +299,7 @@ export const resolveUseDarkTheme = (
   return useDarkThemeByTime(now)
 }
 class Tools {
-  readonly tempDri: { default: string; video: string; images: string }
+  readonly tempDri: { default: string; video: string; videoSent: string; images: string }
   readonly videoPreviews = new Map<string, VideoPreview>()
 
   constructor () {
@@ -306,11 +307,12 @@ class Tools {
     this.tempDri = {
       default: defaultPath,
       video: join(defaultPath, 'kkkdownload', 'video') + sep,
+      videoSent: join(defaultPath, 'kkkdownload', 'video-sent') + sep,
       images: join(defaultPath, 'kkkdownload', 'images') + sep
     }
   }
 
-  registerVideoPreview (filePath: string, removeCache = Config.app.removeCache, ttlMs = 10 * 60 * 1000): VideoPreview {
+  registerVideoPreview (filePath: string, removeCache = Config.app.removeCache, ttlMs = resolveVideoCacheTtlMs(Config.app.cacheKeepDays)): VideoPreview {
     const filename = path.basename(filePath)
     const createdAt = Date.now()
     const info: VideoPreview = {
@@ -344,8 +346,10 @@ class Tools {
     const previewInfo = this.getVideoPreview(safeName)
     const videoPath = previewInfo?.filePath || path.join(this.tempDri.video, safeName)
     const resolvedVideoDir = path.resolve(this.tempDri.video)
+    const resolvedVideoSentDir = path.resolve(this.tempDri.videoSent)
     const resolvedPath = path.resolve(videoPath)
-    if (!resolvedPath.startsWith(resolvedVideoDir + path.sep) && resolvedPath !== resolvedVideoDir) return null
+    const allowedDirs = [resolvedVideoDir, resolvedVideoSentDir]
+    if (!allowedDirs.some(dir => resolvedPath.startsWith(dir + path.sep) || resolvedPath === dir)) return null
     if (!fs.existsSync(resolvedPath)) return null
     return resolvedPath
   }
@@ -577,6 +581,67 @@ class Tools {
       logger.error(`缓存文件: ${normalizedPath} 删除失败！`, error)
       return false
     }
+  }
+
+  /** 发送完成后延时删除视频文件；超过 setTimeout 上限的延时自动分段。 */
+  scheduleVideoRemove (filePath: string, delayMs: number): void {
+    const steps = splitTimerDelay(delayMs)
+    const run = (index: number): void => {
+      setTimeout(() => {
+        if (index + 1 < steps.length) run(index + 1)
+        else this.removeFile(filePath)
+      }, steps[index])
+    }
+    run(0)
+  }
+
+  /** 发送成功后把视频挪到独立目录，避免凌晨整目录清理提前删掉它；返回挪动后的路径。 */
+  moveVideoToSent (filePath: string): string {
+    const targetDir = this.tempDri.videoSent
+    if (!fs.existsSync(filePath)) return filePath
+    if (path.resolve(filePath).startsWith(path.resolve(targetDir) + path.sep)) return filePath
+    try {
+      fs.mkdirSync(targetDir, { recursive: true })
+      let targetPath = path.join(targetDir, path.basename(filePath))
+      if (fs.existsSync(targetPath)) {
+        const ext = path.extname(targetPath)
+        targetPath = path.join(targetDir, `${path.basename(targetPath, ext)}_${Date.now()}${ext}`)
+      }
+      fs.renameSync(filePath, targetPath)
+      const oldName = path.basename(filePath)
+      const info = this.videoPreviews.get(oldName)
+      if (info) {
+        this.videoPreviews.delete(oldName)
+        info.filePath = targetPath
+        info.filename = path.basename(targetPath)
+        this.videoPreviews.set(info.filename, info)
+      }
+      return targetPath
+    } catch (error: unknown) {
+      logger.warn(`视频移动到保留目录失败: ${error instanceof Error ? error.message : String(error)}`)
+      return filePath
+    }
+  }
+
+  /** 删除保留目录里超过保留天数的视频（用于重启后补删、以及每天定时兜底）。 */
+  async cleanupVideoSent (keepDays: number): Promise<number> {
+    const dir = this.tempDri.videoSent
+    if (!fs.existsSync(dir)) return 0
+    const cutoff = Date.now() - keepDays * DAY_MS
+    let removed = 0
+    for (const name of fs.readdirSync(dir)) {
+      const full = path.join(dir, name)
+      try {
+        const stat = fs.statSync(full)
+        if (stat.isFile() && stat.mtimeMs < cutoff) {
+          await fs.promises.unlink(full)
+          removed++
+        }
+      } catch (error: unknown) {
+        logger.warn(`清理保留视频失败: ${full} ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return removed
   }
 
   convertTimestampToDateTime (timestamp: number): string {

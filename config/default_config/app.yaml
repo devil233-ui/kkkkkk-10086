@@ -7,6 +7,9 @@ defaulttool: true
 # 缓存删除，非必要不修改！
 removeCache: true
 
+# 删除视频缓存开启时，视频发送成功后在本地保留的天数（默认 3 天，可填 1~30）
+cacheKeepDays: 3
+
 # 自定义优先级，「默认解析」关闭后才会生效。修改后重启生效
 priority: 800
 
