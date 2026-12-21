@@ -54,6 +54,8 @@ const pickToken = (link: string): string | undefined => {
   }
 }
 
+const NOTE_URL_PATTERN = /(?:xiaohongshu|rednote)\.com\/(?:discovery\/item|explore)\/([0-9a-zA-Z]+)/
+
 /**
  * 解析小红书分享链接，提取笔记 ID 与 xsec_token。
  * @param url 小红书分享链接
@@ -72,10 +74,10 @@ export const getXiaohongshuID = async (url: string, log = true): Promise<Xiaohon
   const normalizedLink = safeDecode(longLink)
   const normalizedInput = safeDecode(url)
   const token = pickToken(effectiveLink) || pickToken(normalizedLink) || pickToken(normalizedInput)
-  const noteId = /xiaohongshu\.com\/(?:discovery\/item|explore)\/([0-9a-zA-Z]+)/.exec(effectiveLink)?.[1] ||
+  const noteId = NOTE_URL_PATTERN.exec(effectiveLink)?.[1] ||
     /[?&]target_note_id=([0-9a-zA-Z]+)/.exec(effectiveLink)?.[1] ||
     /[?&]target_note_id=([0-9a-zA-Z]+)/.exec(normalizedLink)?.[1] ||
-    /xiaohongshu\.com\/(?:discovery\/item|explore)\/([0-9a-zA-Z]+)/.exec(normalizedInput)?.[1]
+    NOTE_URL_PATTERN.exec(normalizedInput)?.[1]
 
   if (!noteId) throw new Error('无法从链接中提取小红书笔记ID')
 

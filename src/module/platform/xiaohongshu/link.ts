@@ -1,5 +1,5 @@
-/** 小红书官方站点与分享短链域名。 */
-export const XIAOHONGSHU_LINK_PATTERN = /(xiaohongshu\.com|xhslink\.(?:com|cn))/i
+/** 小红书官方站点与分享短链域名（含 RedNote）。 */
+export const XIAOHONGSHU_LINK_PATTERN = /(xiaohongshu\.com|rednote\.com|xhslink\.(?:com|cn))/i
 
 /** 判断文本是否包含小红书链接。 */
 export const isXiaohongshuLink = (value: string): boolean => XIAOHONGSHU_LINK_PATTERN.test(value)
