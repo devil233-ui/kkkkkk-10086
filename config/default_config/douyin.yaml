@@ -79,6 +79,12 @@ push:
   cron: '*/10 * * * *'
   # 推送时是否一同解析该作品
   parsedynamic: false
+  # 开启推送解析后需要解析的作品类型：video 视频作品、image 图文作品、article 文章作品
+  # 不配置该字段时保持原有行为（全部解析）；配置为空数组时一个都不解析
+  parseDynamicTypes:
+    - video
+    - image
+    - article
   # 是否打印日志
   log: true
   # 分享链接二维码的类型，web为跳转到抖音网页，download为视频下载直链

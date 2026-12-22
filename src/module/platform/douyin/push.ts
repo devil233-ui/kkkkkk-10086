@@ -3,7 +3,7 @@ import type { BaseEvent } from '@/module/utils/Base'
 import { cleanOldDynamicCache, douyinDB } from '@/module/db/index'
 import type { DouyinFilterPushItem } from '@/module/db/douyin'
 import type { DouyinPushType } from '@/types/database'
-import type { DouyinPushItem as DouyinPushConfigItem } from '@/types/config'
+import type { DouyinPushItem as DouyinPushConfigItem, DouyinWorkType } from '@/types/config'
 import type { DouyinIdData } from './getid.js'
 import { getDouyinID, douyinProcessVideos, pickDouyinPlayUrl } from './index.js'
 import { getDouyinData } from './api.js'
@@ -105,6 +105,17 @@ const escapeHtml = (text: string): string => text
   .replace(/'/g, '&#39;')
 
 export const descToCardHtml = (text: string): string => escapeHtml(text).replace(/\r\n|\n|\r/g, '<br>')
+
+/**
+ * 推送解析的作品类型是否命中配置。
+ * parsedynamic 是总开关；parseDynamicTypes 未配置（旧配置）时保持原有行为全部解析，
+ * 配置为空数组时一个都不解析。
+ */
+const isParseDynamicTypeAllowed = (workType: DouyinWorkType): boolean => {
+  const configured = Config.douyin?.push?.parseDynamicTypes
+  if (!Array.isArray(configured)) return true
+  return configured.includes(workType)
+}
 
 const sendScheduledPushFailureWarning = (summary: DouyinPushRunSummary, consecutiveFailures: number): void => {
   const reasons = summary.reasons.slice(0, 3).join('；') || '未提供具体原因'
@@ -807,7 +818,7 @@ export class DouYinpush extends Base {
               // 是否一同解析该新作品？
               if (Config.douyin?.push?.parsedynamic) {
                 // 如果新作品是视频
-                if (isVideo) {
+                if (isVideo && isParseDynamicTypeAllowed('video')) {
                   try {
                     // 列表接口可能不给bit_rate；复用解析路径的签名直链，避免getLongLink额外下载一遍。
                     const bitRates = workData.video.bit_rate ?? []
@@ -845,7 +856,7 @@ export class DouYinpush extends Base {
                     logger.warn(`[Douyin Push] 作品${actualAwemeId}的视频未能发送，卡片已保留：${reason}`)
                     missedVideos.push({ remark: pushItem.remark, awemeId: actualAwemeId, groupId, reason })
                   }
-                } else if (isImage && iddata.type === 'one_work') { // 如果新作品是图集
+                } else if (isImage && iddata.type === 'one_work' && isParseDynamicTypeAllowed('image')) { // 如果新作品是图集
                   /** @type {import ('@kaguyajs/trss-yunzai-types').icqq.segment[]} */
                   const imageres = []
                   const temp = []
@@ -930,7 +941,7 @@ export class DouYinpush extends Base {
                   } finally {
                     for (const item of temp) await Common.removeFile(item.filepath, true)
                   }
-                } else if (isArticle) {
+                } else if (isArticle && isParseDynamicTypeAllowed('article')) {
                   logger.debug(`[抖音推送] 文章作品 ${workData.aweme_id || actualAwemeId} 已发送动态卡片，跳过二次媒体解析`)
                 }
               }

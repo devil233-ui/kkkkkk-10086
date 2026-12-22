@@ -172,6 +172,12 @@ const bilibiliQualityOptions = [
   option('8K 超高清', 127)
 ]
 
+const douyinWorkTypeOptions = [
+  option('视频作品', 'video'),
+  option('图文作品', 'image'),
+  option('文章作品', 'article')
+]
+
 const bilibiliDynamicTypeOptions = [
   option('视频动态', 'DYNAMIC_TYPE_AV'),
   option('图文动态', 'DYNAMIC_TYPE_DRAW'),
@@ -596,6 +602,7 @@ const schemas: GuobaSchema[] = [
   radio('douyin.push.permission', '设置推送权限', permissionOptions, '抖音推送添加权限'),
   sw('douyin.push.log', '定时任务日志', '打开或关闭定时任务日志'),
   sw('douyin.push.parsedynamic', '一同发送作品视频', '和推送图一同发送新作品内容'),
+  select('douyin.push.parseDynamicTypes', '推送解析作品类型', douyinWorkTypeOptions, '开启推送解析后选择需要解析的作品类型', true),
   radio('douyin.push.shareType', '分享二维码类型', [
     option('抖音网页', 'web'),
     option('视频下载直链', 'download')

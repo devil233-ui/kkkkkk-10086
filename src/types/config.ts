@@ -8,6 +8,9 @@ export type BilibiliDynamicType =
   | 'DYNAMIC_TYPE_DRAW'
   | 'DYNAMIC_TYPE_ARTICLE'
 
+/** 抖音推送二次解析的作品类型，对应抖音作品实际分类：视频、图文、文章 */
+export type DouyinWorkType = 'video' | 'image' | 'article'
+
 export interface AmbientCoverConfig {
   coverOpacity?: number
   overlayEdgeOpacity?: number
@@ -53,6 +56,7 @@ export interface DouyinPushConfig {
   permission?: string
   cron?: string
   parsedynamic?: boolean
+  parseDynamicTypes?: DouyinWorkType[]
   log?: boolean
   shareType?: 'web' | 'download'
   pushVideoQuality?: VideoQuality
