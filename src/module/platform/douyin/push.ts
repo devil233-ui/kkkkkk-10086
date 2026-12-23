@@ -21,6 +21,12 @@ import {
   type DouyinFetchFailureDecision,
   type DouyinPushRunSummary
 } from './pushFailure.js'
+import {
+  DouyinLoginAlertTracker,
+  DouyinWorkFreshnessTracker,
+  readDouyinCookieState,
+  type DouyinLoginAlertKind
+} from './loginState.js'
 
 /**
  * @typedef {import('@ikenxuan/amagi').ApiResponse} ApiResponse
@@ -82,6 +88,10 @@ let activePushStartedAt = 0
 const scheduledPushFailureTracker = new DouyinPushFailureTracker()
 /** 取数（订阅数据获取）连续失败计数，与发送失败分开统计，见 DouyinFetchFailureTracker */
 const scheduledFetchFailureTracker = new DouyinFetchFailureTracker()
+/** 登录态提醒去重：到期前提醒一次、过期后一次，接口提示未登录按恢复后重新武装 */
+const scheduledLoginAlertTracker = new DouyinLoginAlertTracker()
+/** 作品列表整体陈旧检测（所有订阅最新作品都超过 N 天没更新） */
+const scheduledWorkFreshnessTracker = new DouyinWorkFreshnessTracker()
 
 const emptyPushRunSummary = (): DouyinPushRunSummary => ({ attempted: 0, failed: 0, reasons: [] })
 
@@ -148,6 +158,49 @@ const sendScheduledFetchFailureWarning = (decision: DouyinFetchFailureDecision):
 
   Promise.resolve().then(() => Bot?.sendMasterMsg(message)).catch(error => {
     logger.warn(`[抖音推送] 取数失败告警给主人失败: ${summarizeFailure(error)}`)
+  })
+}
+
+/**
+ * 登录态相关的私聊提醒（到期前提醒 / 已过期 / 接口提示未登录 / 列表整体陈旧）。
+ *
+ * 这三类情况都不会抛错：接口照样 success=true 并返回旧作品，既有的
+ * 「取数失败」「发送失败」两条通道统计不到，所以单独一条通道提醒主人。
+ */
+const sendDouyinLoginWarning = (
+  kind: DouyinLoginAlertKind | 'stale',
+  expiryAt: number | null,
+  daysLeft: number | null
+): void => {
+  const expiryText = expiryAt ? Common.convertTimestampToDateTime(expiryAt / 1000) : '未知'
+  let lines: string[]
+  if (kind === 'expiring') {
+    lines = [
+      '抖音登录凭证即将过期',
+      `到期时间：${expiryText}（约 ${Math.max(1, Math.ceil(daysLeft ?? 0))} 天后）`,
+      '请提前在群里发送 #抖音登录 重新扫码；过期后抖音推送会停止，过期期间发布的作品不会补推。'
+    ]
+  } else if (kind === 'expired') {
+    lines = [
+      '抖音登录凭证已过期',
+      `到期时间：${expiryText}`,
+      '抖音推送已停止，请发送 #抖音登录 重新扫码；过期期间发布的作品不会补推。'
+    ]
+  } else if (kind === 'not-logged-in') {
+    lines = [
+      '抖音接口提示当前未登录',
+      'Cookie 可能已失效，抖音推送已停止，请发送 #抖音登录 重新扫码。'
+    ]
+  } else {
+    lines = [
+      '抖音作品列表长时间没有新作品',
+      `所有订阅里最新的作品发布于：${expiryText}（约 ${Math.floor(daysLeft ?? 0)} 天前）`,
+      '可能是登录失效或接口异常，请检查 Cookie；确认后发送 #抖音登录 重新扫码。'
+    ]
+  }
+
+  Promise.resolve().then(() => Bot?.sendMasterMsg(lines.join('\n'))).catch(error => {
+    logger.warn(`[抖音推送] 登录态告警给主人失败: ${summarizeFailure(error)}`)
   })
 }
 
@@ -345,7 +398,11 @@ interface DouyinPushItem extends DouyinFilterPushItem {
 type WillBePushList = Record<string, DouyinPushItem>
 
 interface DouyinListResponse {
-  data?: { aweme_list?: DouyinAweme[] }
+  data?: {
+    aweme_list?: DouyinAweme[]
+    /** 未登录时抖音会在列表响应里带这个提示（Cookie 过期也能返回 success=true） */
+    not_login_module?: { guide_login_tip_exist?: boolean }
+  }
 }
 
 /** `skipDynamic` 读取的推送项字段：数据库过滤所需字段 + 直播标记与话题标签 */
@@ -401,6 +458,15 @@ export class DouYinpush extends Base {
   /** 本轮订阅取数结果：成功数、失败数与最近一次失败原因 */
   private fetchOutcome: { succeeded: number, failed: number, reason?: string } = { succeeded: 0, failed: 0 }
 
+  /** 本轮定时任务开头解析到的 Cookie 是否已过期（过期时不再重复报「列表陈旧」） */
+  private loginCookieExpired = false
+
+  /** 本轮所有订阅作品里最新的发布时间（秒），用于判断列表是否整体陈旧 */
+  private newestPostCreateTime = 0
+
+  /** 本轮作品列表接口是否出现过未登录提示（guide_login_tip_exist） */
+  private loginTipDetected = false
+
   /**
    * 构造函数
    * @param e 事件对象，定时任务触发时没有事件
@@ -454,6 +520,9 @@ export class DouYinpush extends Base {
 
       await this.ensureConfigFields(Config.pushlist.douyin || [])
 
+      // Cookie 到期时间检查：只提醒，不阻塞本轮推送
+      this.checkScheduledLoginState()
+
       // 检查备注信息
       if (await this.checkremark()) {
         this.recordScheduledPushResult(emptyPushRunSummary())
@@ -500,6 +569,26 @@ export class DouYinpush extends Base {
     const decision = scheduledFetchFailureTracker.record(this.fetchOutcome)
     if (decision.shouldNotify) {
       sendScheduledFetchFailureWarning(decision)
+    }
+  }
+
+  /**
+   * 定时轮次开头按 Cookie 里的 sid_guard 到期时间判断：
+   * 到期前 N 天提醒一次、过期后再提醒一次（重新登录换了到期时间才会重新提醒）。
+   * 没有启用的抖音订阅或没配 Cookie 时跳过。
+   */
+  private checkScheduledLoginState (): void {
+    if (this.e) return
+    const subscriptions = (Config.pushlist.douyin || []).filter(item => item.switch !== false)
+    if (subscriptions.length === 0) return
+    const cookie = Config.cookies?.douyin
+    if (!cookie) return
+
+    const state = readDouyinCookieState(cookie)
+    this.loginCookieExpired = state.expired
+    const decision = scheduledLoginAlertTracker.recordCookie(state)
+    if (decision.shouldNotify && decision.kind) {
+      sendDouyinLoginWarning(decision.kind, state.expiryAt, state.daysLeft)
     }
   }
 
@@ -1002,6 +1091,8 @@ export class DouYinpush extends Base {
     const willbepushlist: WillBePushList = {} // 初始化将要推送的列表对象
     // 每轮重置取数计数：runAction 在本方法返回后读取它决定是否告警
     this.fetchOutcome = { succeeded: 0, failed: 0 }
+    this.newestPostCreateTime = 0
+    this.loginTipDetected = false
 
     try {
       /** 过滤掉不启用的订阅项 */
@@ -1038,6 +1129,12 @@ export class DouYinpush extends Base {
             }
 
             const contentList = await this.fetchContentList(pushType, sec_uid, item)
+            if (pushType === 'post') {
+              for (const aweme of contentList) {
+                const createTime = Number(aweme.create_time || 0)
+                if (createTime > this.newestPostCreateTime) this.newestPostCreateTime = createTime
+              }
+            }
             for (const [index, aweme] of contentList.entries()) {
               logger.debug(`开始处理${DOUYIN_PUSH_TYPE_LABELS[pushType]}作品：${aweme.aweme_id}`)
               const validTargets = await this.getValidTargets(aweme, sec_uid, targets, pushType, index)
@@ -1079,7 +1176,26 @@ export class DouYinpush extends Base {
       logger.error('获取抖音用户主页作品列表失败:', error)
     }
 
+    this.recordScheduledLoginSignals()
+
     return willbepushlist
+  }
+
+  /**
+   * 本轮取数结束后的登录态信号：接口未登录提示 + 列表整体陈旧。
+   * 两者都不抛错（接口照样 success=true 并返回旧作品），所以单独提醒。
+   */
+  private recordScheduledLoginSignals (): void {
+    if (this.e) return
+    if (scheduledLoginAlertTracker.recordNotLoggedIn(this.loginTipDetected, this.loginCookieExpired)) {
+      sendDouyinLoginWarning('not-logged-in', null, null)
+    }
+    // Cookie 已过期时由到期提醒负责，不再重复报「列表陈旧」
+    if (this.loginCookieExpired) return
+    const decision = scheduledWorkFreshnessTracker.record(this.newestPostCreateTime)
+    if (decision.shouldNotify) {
+      sendDouyinLoginWarning('stale', this.newestPostCreateTime * 1000, decision.staleDays)
+    }
   }
 
   /**
@@ -1104,6 +1220,9 @@ export class DouYinpush extends Base {
       number: 15,
       typeMode: 'strict'
     }) as DouyinListResponse
+
+    // Cookie 过期时接口仍返回 success=true + 旧作品，只有这个标记能看出未登录
+    if (result?.data?.not_login_module?.guide_login_tip_exist === true) this.loginTipDetected = true
 
     const awemeList = result?.data?.aweme_list || []
     if (awemeList.length === 0 && pushType !== 'post') {

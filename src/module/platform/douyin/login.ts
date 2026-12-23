@@ -153,10 +153,17 @@ const openLoginDialog = async (page: Page): Promise<string> => {
       // 二维码尚未出现，继续检查当前 DOM 中的登录按钮。
     }
 
-    const point = await findLoginButtonPoint(page)
+    const point = await findLoginButtonPoint(page).catch(error => {
+      // 页面跳转/刷新会销毁执行上下文（Execution context was destroyed），
+      // 这不是登录失败，等页面稳定后下一轮继续找入口。
+      logger.debug(`[抖音登录] 查找登录入口时页面跳转，稍后重试: ${error instanceof Error ? error.message : String(error)}`)
+      return null
+    })
     if (point) {
       clickAttempts++
-      await page.mouse.click(point.x, point.y)
+      await page.mouse.click(point.x, point.y).catch(error => {
+        logger.debug(`[抖音登录] 点击登录入口时页面跳转，稍后重试: ${error instanceof Error ? error.message : String(error)}`)
+      })
       logger.debug(`[抖音登录] 已点击当前登录入口，第${clickAttempts}次`)
     }
     await new Promise(resolve => setTimeout(resolve, 1500))
@@ -170,7 +177,7 @@ const openLoginDialog = async (page: Page): Promise<string> => {
       .slice(0, 20),
     hasLoginText: document.body?.innerText?.includes('登录') || false,
     hasMineText: document.body?.innerText?.includes('我的') || false
-  }))
+  })).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
   logger.warn('[抖音登录] 等待登录入口或二维码超时:', pageState)
   throw new Error('登录入口或二维码加载超时')
 }
@@ -335,7 +342,8 @@ const runDouyinLogin = async (
     logger.mark('[抖音登录] 正在使用云崽浏览器加载登录二维码')
     await page.goto('https://www.douyin.com', { timeout: LOGIN_TIMEOUT, waitUntil: 'domcontentloaded' })
 
-    const pageTitle = await page.title()
+    // 抖音首页加载后会自行跳转，读标题时可能正好处在导航中
+    const pageTitle = await page.title().catch(() => '')
     const hasVerifyFrame = page.frames().some(frame => frame.url().includes('/verifycenter/'))
     if (pageTitle.includes('验证码') || hasVerifyFrame) throw new Error('抖音触发验证码中间页，请稍后重试')
 
