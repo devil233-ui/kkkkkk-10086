@@ -298,6 +298,9 @@ interface DouyinUser {
 interface DouyinProfileUser extends DouyinUser {
   nickname: string
   avatar_larger: DouyinAvatar
+  /** 账号已注销/封禁时抖音返回 special_state=1，配合 user_deleted 判定 */
+  special_state_info?: { special_state?: number, title?: string }
+  user_deleted?: boolean
 }
 
 interface DouyinProfileResponse {
@@ -1121,6 +1124,13 @@ export class DouYinpush extends Base {
           // 如果没有订阅群组，跳过该用户
           if (targets.length === 0) continue
 
+          // 账号注销后主页接口照样有响应，但作品/直播列表恒空，再往下走等于每轮推送都白打一遍
+          // 接口、白吃一次风控额度。上游在这里就 continue，本仓库原来没拦。
+          if (userinfo.data.user.special_state_info?.special_state === 1 && userinfo.data.user.user_deleted === true) {
+            logger.warn(`${item.remark}（${sec_uid}）${userinfo.data.user.special_state_info.title || '账号已注销'}，跳过推送`)
+            continue
+          }
+
           for (const pushType of pushTypes) {
             if (pushType === 'live') {
               const liveItem = await this.buildLivePushItem(sec_uid, userinfo, item, targets)
@@ -1135,9 +1145,16 @@ export class DouYinpush extends Base {
                 if (createTime > this.newestPostCreateTime) this.newestPostCreateTime = createTime
               }
             }
+            // 冷启动判定必须在遍历作品之前一次性快照。
+            // hasHistory 查的是 AwemeCaches，而 getValidTargets 给「新订阅群跳过的旧作品」
+            // 写的已读标记也落在同一张表里：边遍历边现查的话，第 2 条作品写完标记后，
+            // 第 3 条起 hasHistory 就变成 true，整个新订阅的历史作品会被当成老订阅全量推一遍。
+            const historySnapshot = pushType === 'post'
+              ? undefined
+              : await this.snapshotPushHistory(sec_uid, targets, pushType)
             for (const [index, aweme] of contentList.entries()) {
               logger.debug(`开始处理${DOUYIN_PUSH_TYPE_LABELS[pushType]}作品：${aweme.aweme_id}`)
-              const validTargets = await this.getValidTargets(aweme, sec_uid, targets, pushType, index)
+              const validTargets = await this.getValidTargets(aweme, sec_uid, targets, pushType, index, historySnapshot)
               if (validTargets.length === 0) continue
 
               const authorUserinfo = pushType === 'post' ? userinfo : await this.getAuthorUserInfo(aweme, userinfo)
@@ -1232,12 +1249,36 @@ export class DouYinpush extends Base {
   }
 
   /**
+   * 在遍历作品列表之前，快照每个目标群的「是否老订阅」。
+   *
+   * 必须一次性取完：{@link getValidTargets} 会给新订阅群跳过的旧作品写已读标记，
+   * 而 `hasHistory` 读的是同一张 AwemeCaches 表，边遍历边查会被自己刚写的标记污染。
+   *
+   * @param sec_uid 用户sec_uid
+   * @param targets 推送目标
+   * @param pushType 推送类型
+   * @returns groupId → 是否已有推送历史
+   */
+  async snapshotPushHistory (
+    sec_uid: string,
+    targets: PushTarget[],
+    pushType: Exclude<DouyinPushType, 'live'>
+  ): Promise<Map<string, boolean>> {
+    const snapshot = new Map<string, boolean>()
+    for (const target of targets) {
+      snapshot.set(target.groupId, Boolean(await douyinDB?.hasHistory(sec_uid, target.groupId, pushType)))
+    }
+    return snapshot
+  }
+
+  /**
    * 过滤指定作品需要推送的群组。
    * @param {DouyinAweme} aweme 作品数据
    * @param {string} sec_uid 用户sec_uid
    * @param {Array<{groupId: string, botId: string}>} targets 推送目标
    * @param {'post'|'favorite'|'recommend'|'live'} pushType 推送类型
    * @param {number} index 列表序号
+   * @param {Map<string, boolean>} [historySnapshot] 遍历列表前取好的订阅历史快照
    * @returns {Promise<Array<{groupId: string, botId: string}>>}
    */
   async getValidTargets (
@@ -1245,7 +1286,8 @@ export class DouYinpush extends Base {
     sec_uid: string,
     targets: PushTarget[],
     pushType: Exclude<DouyinPushType, 'live'>,
-    index: number
+    index: number,
+    historySnapshot?: Map<string, boolean>
   ): Promise<PushTarget[]> {
     const validTargets: PushTarget[] = []
     const now = Date.now()
@@ -1276,7 +1318,12 @@ export class DouYinpush extends Base {
         continue
       }
 
-      const hasHistory = await douyinDB?.hasHistory(sec_uid, target.groupId, pushType)
+      // 冷启动判定读快照而不是现查：hasHistory 与 addAwemeCache 共用 AwemeCaches，
+      // 现查会把本轮刚写下的「跳过旧作品」标记误当成历史记录。
+      // 没传快照时（单测直调等）才退回现查，行为与加快照前一致。
+      const hasHistory = historySnapshot?.has(target.groupId)
+        ? historySnapshot.get(target.groupId)
+        : await douyinDB?.hasHistory(sec_uid, target.groupId, pushType)
       if (hasHistory || index === 0) {
         validTargets.push(target)
       } else {
