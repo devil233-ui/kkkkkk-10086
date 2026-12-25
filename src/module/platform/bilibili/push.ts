@@ -21,6 +21,7 @@ import { sendBilibiliCard, withTimeout } from './cardDelivery.js'
 import { bilibiliTimeoutFailures, resolveBilibiliTimeoutAction } from './timeoutPolicy.js'
 import { buildBilibiliMissedMediaMessage, resolveBilibiliVideoOutcome } from './mediaOutcome.js'
 import type { BilibiliMissedMediaRecord } from './mediaOutcome.js'
+import { isParseDynamicTypeAllowed } from './parseDynamicType.js'
 import { BilibiliFetchFailureTracker } from './fetchFailure.js'
 import type { BilibiliFetchFailureDecision, BilibiliFetchOutcome } from './fetchFailure.js'
 import { classifyMessageSendResult, isSendTimeoutError } from '@/module/utils/messageSend'
@@ -1015,7 +1016,10 @@ export class Bilibilipush extends Base {
                 logger.warn(`bot${botId}不存在或群${groupId}不存在`)
                 continue
               }
-              if (Config.bilibili?.push?.parsedynamic) {
+              // parsedynamic 只是「要不要顺带解析」的总开关，parseDynamicTypes 才是「解析哪些类型」。
+              // 后者 config/default_config 和锅巴面板都暴露了，但这里原来只读总开关，
+              // 于是用户取消勾选的类型照样会被二次解析、在卡片之后多发一条视频/图集消息。
+              if (Config.bilibili?.push?.parsedynamic && isParseDynamicTypeAllowed(dynamicItem.dynamic_type, Config.bilibili?.push?.parseDynamicTypes)) {
                 switch (dynamicItem.dynamic_type) {
                   case 'DYNAMIC_TYPE_AV': {
                     if (send_video) {
