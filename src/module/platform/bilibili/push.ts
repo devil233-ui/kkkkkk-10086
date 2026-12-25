@@ -22,6 +22,7 @@ import { bilibiliTimeoutFailures, resolveBilibiliTimeoutAction } from './timeout
 import { buildBilibiliMissedMediaMessage, resolveBilibiliVideoOutcome } from './mediaOutcome.js'
 import type { BilibiliMissedMediaRecord } from './mediaOutcome.js'
 import { isParseDynamicTypeAllowed } from './parseDynamicType.js'
+import { BILIBILI_DELETED_ACCOUNT_NAME, BilibiliAccountState, isBilibiliAccountGoneCode, isBilibiliDeletedAccountName } from './accountState.js'
 import { BilibiliFetchFailureTracker } from './fetchFailure.js'
 import type { BilibiliFetchFailureDecision, BilibiliFetchOutcome } from './fetchFailure.js'
 import { classifyMessageSendResult, isSendTimeoutError } from '@/module/utils/messageSend'
@@ -241,6 +242,7 @@ const sendBilibiliMissedMediaWarning = (records: BilibiliMissedMediaRecord[]): v
 
 interface AmagiResponse<T> {
   data: T
+  code?: number
 }
 
 interface BilibiliVideoInfo {
@@ -402,6 +404,9 @@ const throttleBilibiliRequest = async (): Promise<void> => {
 
 /** 定时推送专用的取数失败计数：整轮 UP 都取不到数据时累计，恢复即重置。 */
 const scheduledFetchFailureTracker = new BilibiliFetchFailureTracker()
+
+/** 已注销账号的判定缓存：确认后该 UP 后续轮次直接跳过，不再请求接口。 */
+const bilibiliAccountState = new BilibiliAccountState()
 
 /**
  * 整轮取数失败时私聊主人。与「实际发送失败」那条告警互补：
@@ -1287,7 +1292,10 @@ export class Bilibilipush extends Base {
     const handledUids = new Set<number>()
     const willBePushList: WillBePushList = {}
     const liveSubscriptions = userList.filter(item => (
-      item.switch !== false && normalizeBilibiliPushTypes(item.pushTypes).includes('live')
+      item.switch !== false &&
+      normalizeBilibiliPushTypes(item.pushTypes).includes('live') &&
+      // 已确认注销的账号连直播状态也不必再查
+      !bilibiliAccountState.isDeleted(item.host_mid)
     ))
 
     for (const item of liveSubscriptions) {
@@ -1394,10 +1402,21 @@ export class Bilibilipush extends Base {
             allowedDynamicTypes.delete(DynamicType.LIVE_RCMD)
           }
           if (allowedDynamicTypes.size === 0) continue
+          // 已确认注销的账号直接跳过：动态列表要么为空、要么 -404，再请求只是白打接口
+          if (bilibiliAccountState.isDeleted(item.host_mid)) {
+            logger.debug(`[Bilibili 推送] UP主 ${item.remark}（${item.host_mid}）账号已注销，跳过本轮`)
+            continue
+          }
           logger.debug(`[Bilibili 推送] 开始获取UP: ${item.remark}（${item.host_mid}） 的动态列表，推送类型：${pushTypes.join(', ')}`)
           this.pushContext = { groupWithBot: item.group_id }
           await throttleBilibiliRequest()
           const dynamic_list = asAmagiResponse<BiliUserDynamic>(await this.amagi.getBilibiliData('用户主页动态列表数据', { host_mid: item.host_mid, typeMode: 'strict' }))
+          // 已注销账号的动态列表接口直接回 -404（啥都木有）：不算取数失败，记下来后续轮次跳过
+          if (isBilibiliAccountGoneCode(dynamic_list?.code)) {
+            bilibiliAccountState.markDeleted(item.host_mid)
+            logger.warn(`[Bilibili 推送] UP主 ${item.remark}（${item.host_mid}）${BILIBILI_DELETED_ACCOUNT_NAME}，跳过推送`)
+            continue
+          }
           // 结构与内容都拿到才算这个 UP 本轮取数成功；结构缺失按失败处理，
           // 否则 TypeError 会把真正的原因（风控/接口变更）盖掉。
           const dynamicListItems = dynamic_list?.data?.data?.items
@@ -1469,6 +1488,8 @@ export class Bilibilipush extends Base {
               }
             }
           } else {
+            // 空列表既可能是真的没发动态，也可能是账号已注销：名片确认过才跳过
+            if (await this.confirmDeletedBilibiliAccount(item)) continue
             logger.error(`「${item.remark}」的动态列表数量为零！`)
           }
         } catch (error) {
@@ -1492,6 +1513,35 @@ export class Bilibilipush extends Base {
     }
     await this.recordScheduledFetchResult()
     return { willbepushlist }
+  }
+
+  /**
+   * 动态列表为空时复核一次主页名片，确认是不是已注销账号。
+   *
+   * 名片昵称被 B站 固定改成「账号已注销」的才算；确认过的 mid 在缓存期内不再复核，
+   * 确认注销的后续轮次在进入取数前就直接跳过。
+   */
+  private async confirmDeletedBilibiliAccount (item: BilibiliPushConfigItem): Promise<boolean> {
+    if (!bilibiliAccountState.shouldVerify(item.host_mid)) return bilibiliAccountState.isDeleted(item.host_mid)
+    try {
+      await throttleBilibiliRequest()
+      const profile = asAmagiResponse<BiliUserProfile>(await this.amagi.getBilibiliData('用户主页数据', { host_mid: item.host_mid, typeMode: 'strict' }))
+      const card = profile?.data?.data?.card
+      if (isBilibiliAccountGoneCode(profile?.code) || isBilibiliDeletedAccountName(card?.name)) {
+        bilibiliAccountState.markDeleted(item.host_mid)
+        logger.warn(`[Bilibili 推送] UP主 ${item.remark}（${item.host_mid}）${BILIBILI_DELETED_ACCOUNT_NAME}，跳过推送`)
+        return true
+      }
+      if (card?.name === undefined) {
+        logger.warn(`[Bilibili 推送] UP主 ${item.remark}（${item.host_mid}）注销状态复核未拿到名片（code ${String(profile?.code)}），本轮按未注销处理`)
+        return false
+      }
+      bilibiliAccountState.markAlive(item.host_mid)
+      return false
+    } catch (error) {
+      logger.warn(`[Bilibili 推送] UP主 ${item.remark}（${item.host_mid}）注销状态复核失败：${error instanceof Error ? error.message : String(error)}`)
+      return false
+    }
   }
 
   /**
