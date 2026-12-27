@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { isParseDynamicTypeAllowed } from '@/module/platform/bilibili/parseDynamicType'
+import { isParseDynamicEnabled, isParseDynamicTypeAllowed } from '@/module/platform/bilibili/parseDynamicType'
 
 /**
  * B站推送「推送解析动态类型」过滤。
@@ -31,5 +31,17 @@ describe('B站推送解析动态类型过滤', () => {
     expect(isParseDynamicTypeAllowed('DYNAMIC_TYPE_AV', configured)).toBe(true)
     expect(isParseDynamicTypeAllowed('DYNAMIC_TYPE_ARTICLE', configured)).toBe(true)
     expect(isParseDynamicTypeAllowed('DYNAMIC_TYPE_DRAW', configured)).toBe(false)
+  })
+
+  it('总开关关闭时任何类型都不解析，包括专栏', () => {
+    expect(isParseDynamicEnabled('DYNAMIC_TYPE_ARTICLE', { parsedynamic: false, parseDynamicTypes: ['DYNAMIC_TYPE_ARTICLE'] })).toBe(false)
+    expect(isParseDynamicEnabled('DYNAMIC_TYPE_AV', { parsedynamic: false, parseDynamicTypes: ['DYNAMIC_TYPE_AV'] })).toBe(false)
+    expect(isParseDynamicEnabled('DYNAMIC_TYPE_ARTICLE', {})).toBe(false)
+  })
+
+  it('只勾选视频动态时专栏不解析（只推卡片），勾选文章动态时才解析', () => {
+    expect(isParseDynamicEnabled('DYNAMIC_TYPE_ARTICLE', { parsedynamic: true, parseDynamicTypes: ['DYNAMIC_TYPE_AV'] })).toBe(false)
+    expect(isParseDynamicEnabled('DYNAMIC_TYPE_ARTICLE', { parsedynamic: true, parseDynamicTypes: ['DYNAMIC_TYPE_AV', 'DYNAMIC_TYPE_ARTICLE'] })).toBe(true)
+    expect(isParseDynamicEnabled('DYNAMIC_TYPE_AV', { parsedynamic: true, parseDynamicTypes: ['DYNAMIC_TYPE_AV'] })).toBe(true)
   })
 })

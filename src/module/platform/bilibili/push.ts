@@ -21,7 +21,7 @@ import { sendBilibiliCard, withTimeout } from './cardDelivery.js'
 import { bilibiliTimeoutFailures, resolveBilibiliTimeoutAction } from './timeoutPolicy.js'
 import { buildBilibiliMissedMediaMessage, resolveBilibiliVideoOutcome } from './mediaOutcome.js'
 import type { BilibiliMissedMediaRecord } from './mediaOutcome.js'
-import { isParseDynamicTypeAllowed } from './parseDynamicType.js'
+import { isParseDynamicEnabled } from './parseDynamicType.js'
 import { BILIBILI_DELETED_ACCOUNT_NAME, BilibiliAccountState, isBilibiliAccountGoneCode, isBilibiliDeletedAccountName } from './accountState.js'
 import { BilibiliFetchFailureTracker } from './fetchFailure.js'
 import type { BilibiliFetchFailureDecision, BilibiliFetchOutcome } from './fetchFailure.js'
@@ -904,16 +904,20 @@ export class Bilibilipush extends Base {
                 articleContent.content,
                 Common.useDarkTheme()
               )
-              const forwardNodes = await buildBilibiliRichTextForwardNodes(body, {
-                title,
-                summary,
-                shareUrl,
-                imageResolver: (url, index) => processImageUrl(url, `${title}图片`, index, {
-                  Referer: 'https://www.bilibili.com/',
-                  Cookie: Config.cookies.bilibili || ''
+              // 「推送解析动态类型」未勾选文章动态（或总开关关闭）时，专栏只发推送卡片，
+              // 不再把正文合并转发；卡片本身照旧渲染。
+              if (isParseDynamicEnabled(dynamicItem.dynamic_type, Config.bilibili?.push)) {
+                const forwardNodes = await buildBilibiliRichTextForwardNodes(body, {
+                  title,
+                  summary,
+                  shareUrl,
+                  imageResolver: (url, index) => processImageUrl(url, `${title}图片`, index, {
+                    Referer: 'https://www.bilibili.com/',
+                    Cookie: Config.cookies.bilibili || ''
+                  })
                 })
-              })
-              articleForwardPayload = { body, forwardNodes, title, summary, shareUrl }
+                articleForwardPayload = { body, forwardNodes, title, summary, shareUrl }
+              }
 
               const stats = articleData.stats || {}
               const categories = buildBilibiliArticleCategories(articleData.categories)
@@ -1024,7 +1028,7 @@ export class Bilibilipush extends Base {
               // parsedynamic 只是「要不要顺带解析」的总开关，parseDynamicTypes 才是「解析哪些类型」。
               // 后者 config/default_config 和锅巴面板都暴露了，但这里原来只读总开关，
               // 于是用户取消勾选的类型照样会被二次解析、在卡片之后多发一条视频/图集消息。
-              if (Config.bilibili?.push?.parsedynamic && isParseDynamicTypeAllowed(dynamicItem.dynamic_type, Config.bilibili?.push?.parseDynamicTypes)) {
+              if (Config.bilibili?.push && isParseDynamicEnabled(dynamicItem.dynamic_type, Config.bilibili.push)) {
                 switch (dynamicItem.dynamic_type) {
                   case 'DYNAMIC_TYPE_AV': {
                     if (send_video) {

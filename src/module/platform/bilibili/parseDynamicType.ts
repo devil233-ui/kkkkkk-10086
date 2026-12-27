@@ -19,3 +19,12 @@ export const isParseDynamicTypeAllowed = (
   if (!Array.isArray(configured)) return true
   return (configured as string[]).includes(dynamicType)
 }
+
+/**
+ * 推送「二次解析」总判定：总开关 `parsedynamic` 打开，且该动态类型在勾选列表里。
+ * 视频/图集/专栏的附加内容（视频文件、图集转发、专栏内容转发）都走这一条。
+ */
+export const isParseDynamicEnabled = (
+  dynamicType: string,
+  push: { parsedynamic?: boolean, parseDynamicTypes?: unknown } | null | undefined
+): boolean => Boolean(push?.parsedynamic) && isParseDynamicTypeAllowed(dynamicType, push?.parseDynamicTypes)
