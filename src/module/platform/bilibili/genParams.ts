@@ -6,6 +6,7 @@ import Config from '@/module/utils/Config'
 interface BilibiliLoginInfo {
   data: {
     data: {
+      isLogin?: boolean
       vipStatus?: number
     }
   }
@@ -37,6 +38,14 @@ const readVipStatus = (value: unknown): number | undefined => {
   return typeof inner?.vipStatus === 'number' ? inner.vipStatus : undefined
 }
 
+/** 从「登录基本信息」响应中读取 isLogin，读取不到时返回 undefined */
+const readIsLogin = (value: unknown): boolean | undefined => {
+  if (!isRecord(value)) return undefined
+  const data = isRecord(value.data) ? value.data : undefined
+  const inner = isRecord(data?.data) ? data.data : undefined
+  return typeof inner?.isLogin === 'boolean' ? inner.isLogin : undefined
+}
+
 /**
  * 计算请求参数
  * @param apiURL 请求地址
@@ -61,6 +70,8 @@ export interface BilibiliCkStatus {
   Status: '!isLogin' | 'isLogin'
   /** VIP 状态，true 表示是大会员 */
   isVIP: boolean
+  /** 接口是否明确答复未登录（-101 或 isLogin=false）；风控、网络等其它失败无从判断时为 false */
+  notLoggedIn: boolean
 }
 
 /**
@@ -85,19 +96,36 @@ export interface BilibiliCkStatus {
 export async function checkCk (): Promise<BilibiliCkStatus> {
   // 如果Cookie为空或未配置，直接返回未登录状态
   if (Config.cookies.bilibili === '' || Config.cookies.bilibili === null) {
-    return { Status: '!isLogin', isVIP: false }
+    return { Status: '!isLogin', isVIP: false, notLoggedIn: false }
   }
 
   // 获取用户登录信息
   const loginInfo = await getBilibiliData('登录基本信息', Config.cookies.bilibili || '')
 
+  // 以响应里的 isLogin 为准：原来这里无条件返回 isLogin，Cookie 失效了也当登录态用
+  const isLoginField = readIsLogin(loginInfo)
+  const isLogin = isLoginField === true
+  // 只有接口明确答复（isLogin=false 或 -101）才算未登录，-352 风控等其它失败不能冤枉掉登录
+  const notLoggedIn = isLoginField === false || readNormalizedCode(loginInfo) === -101
+
   // 判断VIP状态：vipStatus为1表示是VIP用户
-  const isVIP = readVipStatus(loginInfo) === 1
+  const isVIP = isLogin && readVipStatus(loginInfo) === 1
 
   // 返回登录状态和VIP状态
-  // 注意：无论是否是VIP，只要Cookie有效就返回已登录状态
   return {
-    Status: 'isLogin',
-    isVIP
+    Status: isLogin ? 'isLogin' : '!isLogin',
+    isVIP,
+    notLoggedIn
   }
+}
+
+/** 从 getBilibiliData 归一后的响应中取业务码 */
+const readNormalizedCode = (value: unknown): number | undefined => {
+  if (!isRecord(value)) return undefined
+  if (typeof value.code === 'number') return value.code
+  if (typeof value.code === 'string') {
+    const parsed = Number.parseInt(value.code, 10)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return undefined
 }

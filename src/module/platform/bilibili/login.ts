@@ -1,7 +1,7 @@
-import { Common, Config, Render } from '@/module/utils/index'
-import { getBilibiliData } from './api.js'
-import * as QRCode from 'qrcode'
-import fs from 'node:fs'
+import { createRequire } from 'node:module'
+import type { AmagiError, Credential, Qrcode, WatchHandlers } from '@ikenxuan/amagi'
+import Config from '@/module/utils/Config'
+import { Render } from '@/module/utils/index'
 
 /** 登录流程使用的事件对象，与 douyin/login.ts 的 DouyinLoginEvent 保持一致 */
 export interface BilibiliLoginEvent {
@@ -11,163 +11,137 @@ export interface BilibiliLoginEvent {
   }
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null
+interface BilibiliQrcodeSession {
+  watch: (options?: WatchHandlers) => Promise<
+    | { ok: true; credential: Credential }
+    | { ok: false; error: AmagiError }
+  >
+}
+
+interface AmagiBilibiliLoginModule {
+  createClient: (options: Record<string, unknown>) => {
+    bilibili: { login: { qrcode: () => BilibiliQrcodeSession } }
+  }
+}
 
 /**
- * 按路径读取 amagi 响应里的字段。
+ * 建一个 amagi v7 扫码登录会话（与 karin-plugin-kkk 的用法一致）。
  *
- * `getBilibiliData` 的返回值是 `unknown`，而旧实现直接写 `resp.data.data.url` 连续取值，
- * 中间层缺失时会抛 TypeError。这里保持「取不到就抛」：申请二维码阶段没有 try/catch，
- * 异常继续向调用方冒泡；轮询阶段的异常仍被循环内的 catch 接住并提示重试。
+ * 二维码轮询、状态归一、退避和超时都在会话里完成，本文件只负责出图、发消息、落库。
+ * amagi 的 package exports 在 Vite 下解析失败，沿用 Base.ts 的 CommonJS 兜底。
  */
-const readPath = (value: unknown, path: string[]): unknown => {
-  let current = value
-  for (const key of path) {
-    if (!isRecord(current)) {
-      throw new TypeError(`B站登录接口返回结构异常：读取 ${path.join('.')} 失败`)
+const createQrcodeSession = (): BilibiliQrcodeSession => {
+  const require = createRequire(import.meta.url)
+  const amagi = require('@ikenxuan/amagi') as AmagiBilibiliLoginModule
+  const proxy = Config.request?.proxy
+  return amagi.createClient({
+    cookies: { bilibili: '' },
+    debug: false,
+    request: {
+      timeout: Config.request?.timeout || 15000,
+      proxy: proxy?.switch
+        ? { host: proxy.host, port: Number(proxy.port), protocol: proxy.protocol, auth: proxy.auth }
+        : false
     }
-    current = current[key]
-  }
-  return current
-}
-
-/** 读取指定路径上的字符串，类型不符时按结构异常抛出 */
-const readString = (value: unknown, path: string[]): string => {
-  const found = readPath(value, path)
-  if (typeof found !== 'string') {
-    throw new TypeError(`B站登录接口返回结构异常：${path.join('.')} 不是字符串`)
-  }
-  return found
+  }).bilibili.login.qrcode()
 }
 
 /**
- * 取回复消息的 id。
- *
- * 只读 `message_id`：douyin/login.ts 还会回退到 `messageId`，但本文件的旧实现没有，
- * 迁移阶段不改变可撤回消息的范围。
+ * 登录过程中发出的消息统一登记，结束时一起撤回，避免二维码留在群里
+ * @param e - 消息事件
+ * @returns 带 send / recall / recallAll 的登记器
  */
-const getMessageId = (msg: unknown): unknown => {
-  return isRecord(msg) ? msg.message_id : undefined
+const createMessageTracker = (e: BilibiliLoginEvent) => {
+  const messageIds: unknown[] = []
+
+  const recall = async (id: unknown): Promise<void> => {
+    try {
+      await e.bot?.recallMsg?.(e, id)
+    } catch (error) {
+      logger.debug(`[B站登录] 撤回消息失败: ${String(error)}`)
+    }
+    const index = messageIds.indexOf(id)
+    if (index > -1) messageIds.splice(index, 1)
+  }
+
+  return {
+    /**
+     * 发送并登记一条消息
+     * @returns 这条消息的 id
+     */
+    async send (message: unknown): Promise<unknown> {
+      const sent = await e.reply(message, true)
+      const id = typeof sent === 'object' && sent !== null ? (sent as { message_id?: unknown }).message_id : undefined
+      if (id !== undefined) messageIds.push(id)
+      return id
+    },
+    recall,
+    /** 撤回目前登记的全部消息 */
+    async recallAll (): Promise<void> {
+      await Promise.all(messageIds.splice(0, messageIds.length).map(recall))
+    }
+  }
 }
 
 /**
- * 处理哔哩哔哩登录流程
- * @param e 消息对象
+ * 渲染并发送登录二维码
+ * @returns 二维码消息的 id，扫码后要单独撤回它
+ */
+const sendQrcode = async (e: BilibiliLoginEvent, qrcode: Qrcode, tracker: ReturnType<typeof createMessageTracker>): Promise<unknown> => {
+  const qrimg = await Render('bilibili/qrcodeImg', { share_url: qrcode.content })
+  if (!qrimg || qrimg.length === 0) throw new Error('生成二维码图片失败')
+  return await tracker.send(qrimg)
+}
+
+/** 把会话的失败原因翻成给用户看的话 */
+const noticeOf = (error: AmagiError): string => {
+  if (error.kind === 'risk') return `登录请求被B站风控拦截：${error.message}`
+  if (error.code === 'COOKIE_EXPIRED') return '二维码已失效'
+  return `登录未完成：${error.message}`
+}
+
+/**
+ * 处理哔哩哔哩扫码登录
+ * @param e 消息事件
  */
 export const bilibiliLogin = async (e: BilibiliLoginEvent): Promise<void> => {
-  /** 申请二维码 */
-  const qrcodeurl = await getBilibiliData('申请二维码', { typeMode: 'strict' }) // 获取二维码URL
-  const shareUrl = readString(qrcodeurl, ['data', 'data', 'url'])
-  const qrimg = await QRCode.toDataURL(shareUrl) // 将二维码URL转换为base64图片
-  const base64Data = qrimg ? qrimg.replace(/^data:image\/\w+;base64,/, '') : '' // 提取base64数据
-  const buffer = Buffer.from(base64Data, 'base64') // 将base64数据转换为Buffer
-  fs.writeFileSync(`${Common.tempDri.default}BilibiliLoginQrcode.png`, new Uint8Array(buffer)) // 将二维码图片保存到临时目录
+  const tracker = createMessageTracker(e)
+  let qrcodeMessageId: unknown
+  let scanned = false
 
-  const qrcode_key = readString(qrcodeurl, ['data', 'data', 'qrcode_key']) // 获取二维码的key
-  const messageIds: unknown[] = [] // 存储消息ID的数组
+  try {
+    const session = createQrcodeSession()
 
-  // 发送免责声明和二维码
-  const disclaimerMsg = await e.reply('免责声明:\n您将通过扫码完成获取哔哩哔哩网页端的用户登录凭证（ck），该ck将用于请求哔哩哔哩WEB API接口。\n本BOT不会上传任何有关你的信息到第三方，所配置的 ck 只会用于请求官方 API 接口。\n我方仅提供视频解析及相关哔哩哔哩内容服务,若您的账号封禁、被盗等处罚与我方无关。\n害怕风险请勿扫码 ~') // 发送免责声明
-  const qrcodeMsg = await e.reply(
-    await Render('bilibili/qrcodeImg', { share_url: shareUrl }),
-    true
-  )
+    const outcome = await session.watch({
+      onQrcode: async (qrcode) => {
+        qrcodeMessageId = await sendQrcode(e, qrcode, tracker)
+      },
 
-  const qrcodeMsgId = getMessageId(qrcodeMsg)
-  messageIds.push(getMessageId(disclaimerMsg), qrcodeMsgId) // 将消息ID存入数组
+      onScanned: async () => {
+        if (scanned) return
+        scanned = true
+        await tracker.send('二维码已扫码，未确认')
+        if (qrcodeMessageId !== undefined) await tracker.recall(qrcodeMessageId)
+      },
 
-  /**
-   * 批量撤回消息
-   */
-  const recallMessages = async (): Promise<void> => {
-    await Promise.all(messageIds.filter(id => id).map(async (id) => {
-      try {
-        await e.bot?.recallMsg?.(e, id)
-      } catch { }
-    }))
-  }
-
-  /**
-   * 处理登录成功
-   * @param responseData 登录响应数据
-   */
-  const handleLoginSuccess = async (responseData: unknown): Promise<void> => {
-    const setCookie = readPath(responseData, ['data', 'data', 'headers', 'set-cookie'])
-    Config.modify('cookies', 'bilibili', Array.isArray(setCookie)
-      ? setCookie.join('; ')
-      : setCookie)
-    await e.reply('登录成功！用户登录凭证已保存至cookies.yaml', true)
-    await recallMessages()
-  }
-
-  /**
-   * 处理二维码已扫描但未确认
-   */
-  const handleQrScanned = async (): Promise<void> => {
-    const scannedMsg = await e.reply('二维码已扫码，未确认', true)
-    messageIds.push(getMessageId(scannedMsg))
-
-    // 撤回原二维码消息
-    try {
-      if (qrcodeMsgId) {
-        await e.bot?.recallMsg?.(e, qrcodeMsgId)
+      onSuccess: async (credential) => {
+        // 会话已把 Set-Cookie 合并成干净的 name=value 串，直接落库即可
+        if (Config.modify('cookies', 'bilibili', credential.cookie) === false) {
+          throw new Error('保存登录凭证失败')
+        }
       }
-    } catch { }
+    })
 
-    // 从消息ID列表中移除已撤回的消息
-    const index = messageIds.indexOf(qrcodeMsgId)
-    if (index > -1) {
-      messageIds.splice(index, 1)
+    if (outcome.ok) {
+      await e.reply('登录成功！用户登录凭证已保存至cookies.yaml', true)
+    } else {
+      logger.warn(`[B站登录] 会话结束于失败态: kind=${outcome.error.kind} code=${outcome.error.code}`)
+      await e.reply(noticeOf(outcome.error), true)
     }
-  }
-
-  /**
-   * 处理二维码失效
-   */
-  const handleQrExpired = async (): Promise<void> => {
-    await e.reply('二维码已失效', true)
-    await recallMessages()
-  }
-
-  /** 轮询二维码状态 */
-  let hasScanned = false
-
-  while (true) {
-    try {
-      const qrcodeStatusData = await getBilibiliData('二维码状态', { qrcode_key, typeMode: 'strict' })
-      const rawStatusCode = readPath(qrcodeStatusData, ['data', 'data', 'data', 'code'])
-      // 旧实现用 switch 严格比较数字，非数字一律落到 default（继续轮询），这里保持一致
-      const statusCode = typeof rawStatusCode === 'number' ? rawStatusCode : undefined
-
-      switch (statusCode) {
-        case 0: // 登录成功
-          await handleLoginSuccess(qrcodeStatusData)
-          return
-
-        case 86038: // 二维码失效
-          await handleQrExpired()
-          return
-
-        case 86090: // 二维码已扫描，未确认
-          if (!hasScanned) {
-            await handleQrScanned()
-            hasScanned = true
-          }
-          break
-
-        case 86101: // 未扫描
-        default:
-          // 继续轮询
-          break
-      }
-
-      await Common.sleep(3000)
-    } catch (error) {
-      console.error('轮询二维码状态时发生错误:', error)
-      await e.reply('登录过程中发生错误，请重试', true)
-      await recallMessages()
-      return
-    }
+  } catch (error) {
+    logger.error(`[B站登录] 登录流程出错: ${String(error)}`)
+    await e.reply('登录过程中发生错误，请重试', true)
+  } finally {
+    await tracker.recallAll()
   }
 }

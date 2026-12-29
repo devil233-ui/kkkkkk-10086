@@ -183,9 +183,18 @@ export const getBilibiliData = async (
   // 这里补回 6.x 的失败形态：code 归一成 B 站错误码数字，message 走错误码表。
   if (isPlainRecord(result) && result.success === false) {
     const parsed = Number.parseInt(String(result.message ?? ''), 10)
-    const code = Number.isFinite(parsed) ? parsed : -1
+    const errorField = result.error as { message?: string, platform?: { code?: unknown } } | string | undefined
+    // amagi 7 的失败响应把平台业务码放在 error.platform.code，message 往往是中文
+    // （如「账号未登录」）：message 解析不出数字时优先取平台码，别一律归到 -1，
+    // 否则 -101 会被映射成「应用程序不存在或已被封禁」，记得看不出真正原因。
+    const platformParsed = typeof errorField === 'object' && errorField !== null
+      ? Number.parseInt(String(errorField.platform?.code ?? ''), 10)
+      : Number.NaN
+    const platformCode = Number.isFinite(platformParsed) && String(platformParsed) in bilibiliErrorCodeMap
+      ? platformParsed
+      : undefined
+    const code = Number.isFinite(parsed) ? parsed : (platformCode ?? -1)
     const mapped = bilibiliErrorCodeMap[String(code) as keyof typeof bilibiliErrorCodeMap]
-    const errorField = result.error as { message?: string } | string | undefined
     const detail = typeof errorField === 'string'
       ? errorField
       : (errorField?.message ?? '')

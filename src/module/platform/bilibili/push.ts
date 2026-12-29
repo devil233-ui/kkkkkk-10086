@@ -25,6 +25,9 @@ import { isParseDynamicEnabled } from './parseDynamicType.js'
 import { BILIBILI_DELETED_ACCOUNT_NAME, BilibiliAccountState, isBilibiliAccountGoneCode, isBilibiliDeletedAccountName } from './accountState.js'
 import { BilibiliFetchFailureTracker } from './fetchFailure.js'
 import type { BilibiliFetchFailureDecision, BilibiliFetchOutcome } from './fetchFailure.js'
+import { BilibiliLoginAlertTracker, readBilibiliCookieState } from './loginState.js'
+import type { BilibiliLoginAlertKind } from './loginState.js'
+import { checkCk } from './genParams.js'
 import { classifyMessageSendResult, isSendTimeoutError } from '@/module/utils/messageSend'
 import type { BilibiliFilterPushItem } from '@/module/db/bilibili'
 import common from '@/runtime/host/common'
@@ -405,6 +408,9 @@ const throttleBilibiliRequest = async (): Promise<void> => {
 /** 定时推送专用的取数失败计数：整轮 UP 都取不到数据时累计，恢复即重置。 */
 const scheduledFetchFailureTracker = new BilibiliFetchFailureTracker()
 
+/** 登录态提醒去重：到期前提醒一次、过期后一次，接口提示未登录按恢复后重新武装 */
+const scheduledLoginAlertTracker = new BilibiliLoginAlertTracker()
+
 /** 已注销账号的判定缓存：确认后该 UP 后续轮次直接跳过，不再请求接口。 */
 const bilibiliAccountState = new BilibiliAccountState()
 
@@ -417,6 +423,43 @@ const sendScheduledFetchFailureWarning = (decision: BilibiliFetchFailureDecision
   const message = `B站推送连续 ${decision.consecutiveFailures} 轮没取到任何订阅数据（本轮失败 ${decision.failed} 个）${reason}\n请检查 B站 cookie、出口 IP 是否被风控，或看日志里的方法名。`
   Promise.resolve().then(() => Bot?.sendMasterMsg(message)).catch(error => {
     logger.error(`[Bilibili 推送] 取数失败私聊告警发送失败: ${String(error)}`)
+  })
+}
+
+/**
+ * 登录态相关的私聊提醒（到期前提醒 / 已过期 / 接口提示未登录）。
+ *
+ * 登录态失效时接口会回 -352 风控或空列表：既有的「取数失败」告警要连挂 3 轮才响，
+ * 而且看不出是 cookie 的问题，所以单独一条通道提前把话说清楚。
+ */
+const sendBilibiliLoginWarning = (
+  kind: BilibiliLoginAlertKind,
+  expiryAt: number | null,
+  daysLeft: number | null
+): void => {
+  const expiryText = expiryAt ? Common.convertTimestampToDateTime(expiryAt / 1000) : '未知'
+  let lines: string[]
+  if (kind === 'expiring') {
+    lines = [
+      'B站登录凭证即将过期',
+      `到期时间：${expiryText}（约 ${Math.max(1, Math.ceil(daysLeft ?? 0))} 天后）`,
+      '请提前在群里发送 #B站登录 重新扫码；过期后 B站推送会失败，超过 24 小时的动态不会补推。'
+    ]
+  } else if (kind === 'expired') {
+    lines = [
+      'B站登录凭证已过期',
+      `到期时间：${expiryText}`,
+      'B站推送会失败或为空，请发送 #B站登录 重新扫码；超过 24 小时的动态不会补推。'
+    ]
+  } else {
+    lines = [
+      'B站接口提示当前未登录',
+      'Cookie 可能已失效，B站推送会失败，请发送 #B站登录 重新扫码。'
+    ]
+  }
+
+  Promise.resolve().then(() => Bot?.sendMasterMsg(lines.join('\n'))).catch(error => {
+    logger.warn(`[Bilibili 推送] 登录态告警给主人失败: ${String(error)}`)
   })
 }
 
@@ -459,6 +502,8 @@ export class Bilibilipush extends Base {
    * `recordScheduledFetchResult` 的连续失败告警。交互式解析有 event，不受它影响。
    */
   suppressScheduledApiErrorCards = true
+  /** 本轮开始时 Cookie 是否已过期；过期的到期提醒会覆盖「未登录」提醒，避免同一件事私聊两条 */
+  private loginCookieExpired = false
   /**
    * 构造函数
    * @param {*} [e] - 事件对象，定时任务触发时没有事件
@@ -502,6 +547,8 @@ export class Bilibilipush extends Base {
     try {
       await this.syncConfigToDatabase()
       this.ensureConfigFields(Config.pushlist.bilibili || [])
+      // Cookie 到期与登录态检查：只提醒，不阻塞本轮推送
+      await this.checkScheduledLoginState()
       // 清理旧的动态缓存记录
       const deletedCount = await cleanOldDynamicCache('bilibili', 1)
       if (deletedCount > 0) {
@@ -521,6 +568,40 @@ export class Bilibilipush extends Base {
     } catch (error) {
       logger.error(error)
       return false
+    }
+  }
+
+  /**
+   * 定时轮次开头检查 B站登录态，只提醒不做阻塞。
+   *
+   * 1) 按 Cookie 里 SESSDATA 的到期时间：到期前 N 天提醒一次、过期后再提醒一次
+   *    （重新登录换了到期时间才会重新提醒）；
+   * 2) 再用现有的 checkCk() 向「登录基本信息」确认一次是否被接口判定为未登录
+   *    （只有明确 -101 / isLogin=false 才算数，风控和网络失败不提醒）。
+   * 没有启用的 B站订阅、或没配 Cookie 时跳过。
+   */
+  private async checkScheduledLoginState (): Promise<void> {
+    if (this.e) return
+    const subscriptions = (Config.pushlist.bilibili || []).filter(item => item.switch !== false)
+    if (subscriptions.length === 0) return
+    const cookie = Config.cookies?.bilibili
+    if (!cookie) return
+
+    const state = readBilibiliCookieState(cookie)
+    this.loginCookieExpired = state.expired
+    const decision = scheduledLoginAlertTracker.recordCookie(state)
+    if (decision.shouldNotify && decision.kind) {
+      sendBilibiliLoginWarning(decision.kind, state.expiryAt, state.daysLeft)
+    }
+
+    try {
+      const ck = await checkCk()
+      const shouldWarn = scheduledLoginAlertTracker.recordNotLoggedIn(ck.notLoggedIn, this.loginCookieExpired)
+      if (shouldWarn) {
+        sendBilibiliLoginWarning('not-logged-in', null, null)
+      }
+    } catch (error) {
+      logger.warn(`[Bilibili 推送] 检查登录态失败: ${String(error)}`)
     }
   }
 
