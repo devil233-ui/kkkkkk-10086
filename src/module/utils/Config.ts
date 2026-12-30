@@ -81,6 +81,8 @@ interface FilterDatabase<TId extends string | number> {
   addFilterTag?: (id: TId, tag: string) => Promise<unknown>
 }
 
+type BilibiliCredentialPair = { bilibili: string, bilibiliRefreshToken: string }
+
 type CompleteConfig = Partial<PluginConfigMap> & {
   app?: AppConfig & UploadConfig
   amagi: AmagiConfig
@@ -88,9 +90,11 @@ type CompleteConfig = Partial<PluginConfigMap> & {
 
 type ConfigService = PluginConfigMap & {
   amagi: AmagiConfig
+  bilibiliRefreshToken: Cfg['bilibiliRefreshToken']
   All: Cfg['All']
   modify: Cfg['modify']
   ModifyPro: Cfg['ModifyPro']
+  saveBilibiliCredentialsIfCurrent: Cfg['saveBilibiliCredentialsIfCurrent']
   saveGuobaConfig: Cfg['saveGuobaConfig']
   /** 运行时的 Proxy 会转发这个方法，业务代码里以 `Config.getConfig?.(name)` 的形式调用 */
   getConfig: Cfg['getConfig']
@@ -154,6 +158,17 @@ export class Cfg {
       kuaishou: normalizeCookieValue(raw.kuaishou),
       xiaohongshu: normalizeCookieValue(raw.xiaohongshu)
     }
+  }
+
+  /**
+   * B站续期令牌（refresh_token）。
+   *
+   * 不并进 `cookies`：那个 getter 被当成平台名集合用，会整份交给 amagi，
+   * 还会被锅巴面板回显，令牌混进去就是泄露。
+   */
+  get bilibiliRefreshToken (): string {
+    const raw = this.getDefOrConfig('cookies') as unknown as Record<string, unknown>
+    return normalizeCookieValue(raw.bilibiliRefreshToken)
   }
 
   get douyin (): DouyinConfig {
@@ -305,6 +320,10 @@ export class Cfg {
   }
 
   modify<K extends ConfigName> (name: K, key: string, value: unknown, type: ConfigSource = 'config'): boolean {
+    // 单独改 B站 cookie 时同样维护续期令牌：cookie 变了/清空则把旧令牌一起作废
+    if (name === 'cookies' && type === 'config' && key === 'bilibili') {
+      return this.writeModuleConfig('cookies', { bilibili: value }, type)
+    }
     const success = new YamlReader(this.configFile(type, name)).set(key, value)
     if (success) delete this.config[`${type}.${name}`]
     return success
@@ -339,6 +358,31 @@ export class Cfg {
     return this.writeModuleConfig(name, value, type)
   }
 
+  /**
+   * 只在配置文件里的 B站凭据仍是续期前那一组时才整组写入新 cookie + 续期令牌。
+   *
+   * 续期期间用户可能重新扫码登录或改了配置，这时以文件里的新值为准（返回 conflict），
+   * 避免把刚扫码得到的新 cookie 覆盖成旧链续出来的结果。
+   */
+  saveBilibiliCredentialsIfCurrent (
+    expected: BilibiliCredentialPair,
+    next: BilibiliCredentialPair
+  ): 'written' | 'conflict' | 'failed' {
+    const path = this.configFile('config', 'cookies')
+    if (!fs.existsSync(path)) return 'failed'
+    const reader = new YamlReader(path)
+    if (
+      normalizeCookieValue(reader.document.get('bilibili')) !== normalizeCookieValue(expected.bilibili) ||
+      normalizeCookieValue(reader.document.get('bilibiliRefreshToken')) !== normalizeCookieValue(expected.bilibiliRefreshToken)
+    ) return 'conflict'
+
+    reader.document.set('bilibili', next.bilibili)
+    reader.document.set('bilibiliRefreshToken', next.bilibiliRefreshToken)
+    const success = reader.write()
+    if (success) delete this.config['config.cookies']
+    return success ? 'written' : 'failed'
+  }
+
   /** 保存锅巴白名单配置，并在同一次原子写入中清理已知废弃键。 */
   saveGuobaConfig (
     name: ConfigName,
@@ -351,7 +395,9 @@ export class Cfg {
     if (!fs.existsSync(file)) return false
 
     const reader = new YamlReader(file)
-    for (const [key, item] of Object.entries(value)) reader.document.set(key, item)
+    const entries: Array<[string, unknown]> = Object.entries(value)
+    if (name === 'cookies' && type === 'config' && !applyBilibiliRefreshTokenGuard(reader, entries)) return false
+    for (const [key, item] of entries) reader.document.set(key, item)
     for (const key of deprecatedKeys) deleteDocumentPath(reader.document, key)
 
     const success = reader.write()
@@ -557,11 +603,44 @@ export class Cfg {
     const path = this.configFile(type, name)
     if (!fs.existsSync(path)) return false
     const reader = new YamlReader(path)
-    for (const [key, item] of Object.entries(value)) reader.document.set(key, item)
+    const entries: Array<[string, unknown]> = Object.entries(value)
+    if (name === 'cookies' && type === 'config' && !applyBilibiliRefreshTokenGuard(reader, entries)) return false
+    for (const [key, item] of entries) reader.document.set(key, item)
     const success = reader.write()
     if (success) delete this.config[`${type}.${name}`]
     return success
   }
+}
+
+/**
+ * 改 B站 cookie 时维护续期令牌的一致性：
+ * - 写入的 cookie 与文件里的相同：保留现有令牌；
+ * - 写入的 cookie 变了（扫码/手动粘贴/面板保存）：旧令牌作废，清空等下一次登录重新写入；
+ * - 写入空 cookie 但同一请求带非空令牌：视为异常提交，拒绝这次写入；
+ * - 清空 cookie：同时清空令牌。
+ * 返回 false 表示这次写入应整体放弃。
+ */
+const applyBilibiliRefreshTokenGuard = (
+  reader: YamlReader,
+  entries: Array<[string, unknown]>
+): boolean => {
+  const cookieIndex = entries.findIndex(([key]) => key === 'bilibili')
+  if (cookieIndex === -1) return true
+
+  const cookie = normalizeCookieValue(entries[cookieIndex][1])
+  const tokenIndex = entries.findIndex(([key]) => key === 'bilibiliRefreshToken')
+  if (!cookie) {
+    if (tokenIndex !== -1 && normalizeCookieValue(entries[tokenIndex][1])) return false
+    entries[cookieIndex] = ['bilibili', '']
+    if (tokenIndex !== -1) entries[tokenIndex] = ['bilibiliRefreshToken', '']
+    else entries.push(['bilibiliRefreshToken', ''])
+    return true
+  }
+
+  if (tokenIndex === -1 && cookie !== normalizeCookieValue(reader.document.get('bilibili'))) {
+    entries.push(['bilibiliRefreshToken', ''])
+  }
+  return true
 }
 
 /** 旧键清理必须容忍旧页面把父级配置提交成标量，不能让清理动作反过来阻断正常保存。 */

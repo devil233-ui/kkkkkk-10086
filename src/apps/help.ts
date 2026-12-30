@@ -176,6 +176,15 @@ const buildHelpGroups = (): HelpGroup[] => [
         roles: ['master']
       },
       {
+        title: '#B站续期',
+        description: '刷新 B站登录态（续期 Cookie 与续期令牌）',
+        icon: {
+          name: 'streamline-ultimate:bilibili-logo-bold',
+          color: '#7fe1fa'
+        },
+        roles: ['master']
+      },
+      {
         title: '锅巴面板',
         description: '在锅巴插件管理中配置 kkkkkk-10086',
         icon: 'ph:sliders-horizontal-fill',

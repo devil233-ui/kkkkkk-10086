@@ -57,6 +57,9 @@ vi.mock('@/module/platform/bilibili/api.js', () => ({
 vi.mock('@/module/platform/bilibili/genParams.js', () => ({
   checkCk: vi.fn(async () => ({ Status: 'isLogin', isVIP: false, notLoggedIn: false }))
 }))
+vi.mock('@/module/platform/bilibili/login.js', () => ({
+  maybeAutoRefreshBilibiliCredential: vi.fn(async () => {})
+}))
 vi.mock('@/module/platform/bilibili/videoInfo.js', () => ({
   fetchBilibiliVideoInfo: vi.fn()
 }))

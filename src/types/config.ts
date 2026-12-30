@@ -18,6 +18,8 @@ export interface AmbientCoverConfig {
 }
 export interface CookiesConfig {
   bilibili?: string | null
+  /** B站续期令牌（登录时随二维码状态下发，用于到期前自动续期；不在面板展示） */
+  bilibiliRefreshToken?: string | null
   douyin?: string | null
   kuaishou?: string | null
   xiaohongshu?: string | null

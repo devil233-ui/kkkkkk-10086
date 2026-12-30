@@ -28,6 +28,7 @@ import type { BilibiliFetchFailureDecision, BilibiliFetchOutcome } from './fetch
 import { BilibiliLoginAlertTracker, readBilibiliCookieState } from './loginState.js'
 import type { BilibiliLoginAlertKind } from './loginState.js'
 import { checkCk } from './genParams.js'
+import { maybeAutoRefreshBilibiliCredential } from './login.js'
 import { classifyMessageSendResult, isSendTimeoutError } from '@/module/utils/messageSend'
 import type { BilibiliFilterPushItem } from '@/module/db/bilibili'
 import common from '@/runtime/host/common'
@@ -383,13 +384,16 @@ export { DynamicType }
 
 /**
  * Bilibili基础请求头配置
+ *
+ * Cookie 每次现读：登录或自动续期写回新 cookie 后立刻生效，
+ * 不会继续拿模块加载时的旧 cookie 去拉接口/下载文件。
  * @type {downloadFileOptions['headers']}
  */
-const bilibiliBaseHeaders = {
+const getBilibiliBaseHeaders = () => ({
   ...baseHeaders,
   Referer: 'https://api.bilibili.com/',
   Cookie: Config.cookies.bilibili
-}
+})
 
 /**
  * B站对短时间内的连续动态列表请求会回 -352 风控。
@@ -587,7 +591,14 @@ export class Bilibilipush extends Base {
     const cookie = Config.cookies?.bilibili
     if (!cookie) return
 
-    const state = readBilibiliCookieState(cookie)
+    // 快到期的 cookie 先尝试自动续期；失败时下面的到期提醒照常发出，提醒用户重新扫码
+    try {
+      await maybeAutoRefreshBilibiliCredential()
+    } catch (error) {
+      logger.warn(`[Bilibili 推送] 自动续期检查失败: ${String(error)}`)
+    }
+
+    const state = readBilibiliCookieState(Config.cookies?.bilibili || cookie)
     this.loginCookieExpired = state.expired
     const decision = scheduledLoginAlertTracker.recordCookie(state)
     if (decision.shouldNotify && decision.kind) {
@@ -1165,14 +1176,14 @@ export class Bilibilipush extends Base {
                         videoUrl,
                         {
                           title: `Bil_V_${infoData.data.data.bvid}.mp4`,
-                          headers: bilibiliBaseHeaders
+                          headers: getBilibiliBaseHeaders()
                         }
                       )
                       const mp3File = await downloadFile(
                         audioUrl,
                         {
                           title: `Bil_A_${infoData.data.data.bvid}.mp3`,
-                          headers: bilibiliBaseHeaders
+                          headers: getBilibiliBaseHeaders()
                         }
                       )
 
@@ -1266,7 +1277,7 @@ export class Bilibilipush extends Base {
                             liveVideoUrl: img2.live_url,
                             index: imageIndex,
                             headers: {
-                              ...bilibiliBaseHeaders,
+                              ...getBilibiliBaseHeaders(),
                               Referer: 'https://www.bilibili.com/'
                             }
                           })
@@ -1278,7 +1289,7 @@ export class Bilibilipush extends Base {
                           }
                         }
 
-                        const imageUrl = await processImageUrl(imageSrc, dynamicItem.remark || 'B站动态图片', imageIndex, bilibiliBaseHeaders)
+                        const imageUrl = await processImageUrl(imageSrc, dynamicItem.remark || 'B站动态图片', imageIndex, getBilibiliBaseHeaders())
                         imgArray.push(segment.image(imageUrl))
                       }
 

@@ -189,6 +189,11 @@ export class kkkAdmin extends plugin {
           permission: 'master'
         },
         {
+          reg: /^#?(kkk)?\s*[Bb]站\s*(登录态)?\s*(续期|刷新)$/i,
+          fnc: 'Brefresh',
+          permission: 'master'
+        },
+        {
           reg: /^#?(kkk)?\s*抖音(扫码)?\s*登录$/i,
           fnc: 'dylogin',
           permission: 'master'
@@ -273,6 +278,13 @@ export class kkkAdmin extends plugin {
     const { bilibiliLogin } = await import('@/module/platform/bilibili/login')
     // 同 dylogin：bilibiliLogin 只用到 reply 与 bot.recallMsg，且把 reply 声明为必填；命令事件上必然带 reply
     await bilibiliLogin(e as Parameters<typeof bilibiliLogin>[0])
+    return true
+  }
+
+  async Brefresh (e: CommandEvent): Promise<boolean> {
+    const { bilibiliRefreshLogin } = await import('@/module/platform/bilibili/login')
+    // bilibiliRefreshLogin 只用 reply；命令事件上必然带 reply
+    await bilibiliRefreshLogin(e as Parameters<typeof bilibiliRefreshLogin>[0])
     return true
   }
 
