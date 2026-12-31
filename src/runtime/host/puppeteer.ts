@@ -35,35 +35,53 @@ interface HostPuppeteerBase {
 
 type DealTemplate = (name: string, data: Record<string, unknown>) => string | false
 
-interface YunzaiPuppeteer extends HostPuppeteerBase {
+interface YunzaiRenderer extends HostPuppeteerBase {
   dealTpl?: DealTemplate
 }
 
+interface YunzaiRendererLoader extends YunzaiRenderer {
+  renderers?: Map<string, YunzaiRenderer>
+}
+
 const { default: hostPuppeteer } = await importHost<HostPuppeteerModule>('lib', 'puppeteer', 'puppeteer.js')
-const yunzaiPuppeteer = hostPuppeteer as YunzaiPuppeteer
+const yunzaiPuppeteer = hostPuppeteer as YunzaiRendererLoader
 
 /**
- * Yunzai's legacy renderer preprocesses every `tplFile` with art-template.
- * Intercept only KKK's explicitly marked standalone documents and return their
- * renderer-relative path unchanged; ordinary Yunzai templates keep the native
- * `dealTpl` implementation.
+ * Yunzai 的 dealTpl 用 art-template 处理每个 `tplFile` 并把它写到 temp/html 里。
+ * 插件已经自己生成好完整的静态 HTML，这里只把它的相对路径交还给渲染器，跳过二次写盘；
+ * 其它模板仍然走原生 dealTpl。
  */
-const originalDealTemplate = yunzaiPuppeteer.dealTpl
-if (originalDealTemplate) {
-  yunzaiPuppeteer.dealTpl = (name, data) => {
-    const staticHtmlPath = data[STATIC_HTML_FILE_KEY]
-    if (typeof staticHtmlPath === 'string') {
-      const relativePath = relative(process.cwd(), staticHtmlPath)
-      const escapesRoot = relativePath === '..' ||
-        relativePath.startsWith(`..${sep}`) ||
-        isAbsolute(relativePath)
-      if (relativePath && !escapesRoot) {
-        return `./${relativePath.split(sep).join('/')}`
-      }
-      return false
-    }
-    return originalDealTemplate.call(yunzaiPuppeteer, name, data)
+const getStaticHtmlRelativePath = (data: Record<string, unknown>): string | false | undefined => {
+  const staticHtmlPath = data[STATIC_HTML_FILE_KEY]
+  if (typeof staticHtmlPath !== 'string') return undefined
+  const relativePath = relative(process.cwd(), staticHtmlPath)
+  const escapesRoot = relativePath === '..' ||
+    relativePath.startsWith(`..${sep}`) ||
+    isAbsolute(relativePath)
+  if (relativePath && !escapesRoot) {
+    return `./${relativePath.split(sep).join('/')}`
   }
+  return false
+}
+
+/**
+ * `dealTpl` 是 Renderer 构造函数里绑到各个渲染器实例上的自有方法；
+ * `lib/puppeteer/puppeteer.js` 导出的是 loader（配置了 renderer.name 时是那个实例本身）。
+ * loader 里真正的渲染器在 `renderers` Map 上，因此两边都要补。
+ */
+const patchDealTemplate = (renderer: YunzaiRenderer | undefined): void => {
+  const originalDealTemplate = renderer?.dealTpl
+  if (!renderer || typeof originalDealTemplate !== 'function') return
+  renderer.dealTpl = (name, data) => {
+    const staticHtmlPath = getStaticHtmlRelativePath(data)
+    if (staticHtmlPath !== undefined) return staticHtmlPath
+    return originalDealTemplate.call(renderer, name, data)
+  }
+}
+
+patchDealTemplate(yunzaiPuppeteer)
+if (yunzaiPuppeteer.renderers instanceof Map) {
+  for (const renderer of yunzaiPuppeteer.renderers.values()) patchDealTemplate(renderer)
 }
 
 const withStaticHtml = (
